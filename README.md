@@ -256,13 +256,36 @@ Do these once, in order:
 
 Worth knowing before changing any of it:
 
-- Submissions are written to `localStorage` first and queued for sync, so a
-  scout can work through a whole match with no connection.
+- Submissions are written to IndexedDB first and queued for sync, so a scout
+  can work through a whole match with no connection.
+- Offline user work (offline queues, My QR Codes copies, scanned QR data, chunk
+  buffers) lives in the IndexedDB database `falconscout_local`, reached only
+  through `src/lib/localStore.ts`. A failed save shows the scout a toast
+  (`src/lib/localSaveToasts.ts`). The submit flow says "saved offline" only once
+  the queue entry is confirmed, waiting at most 3 s (`src/lib/saveOutcome.ts`).
 - The same data is kept locally to regenerate QR codes, which is how data moves
   between phones when there is no uplink at all.
 - Signing in requires a network, but a device that has signed in once keeps a
   cached viewer and renders from it when the backend is unreachable.
 - **Settings → Clear Cache only clears re-fetchable API and Convex responses.**
-  Queued submissions, QR backups, scanned data and the cached session are never
-  touched. If you add a new `localStorage` key that holds user work, add it to
-  `NEVER_CLEAR` in `src/lib/persistentCache.ts`.
+  `falconscout_local` is a separate database (not `falconscout_cache`), so Clear
+  Cache cannot touch queued submissions, QR backups, scanned data or chunk
+  buffers. The cached session is never touched either. To store new user work,
+  add its key to `LOCAL_KEYS` and a merge rule in the `MERGE` table in
+  `localStore.ts`.
+  `NEVER_CLEAR` in `src/lib/persistentCache.ts` guards the localStorage keys that
+  hold user work or offline-critical state. That includes the cached viewer, UI
+  prefs and admin event key, which stay in localStorage. It also covers
+  pre-migration copies of the `localStore` keys, and those copies stay in
+  localStorage whenever IndexedDB is unavailable.
+
+### Rollout: offline storage in IndexedDB
+
+- On a device's first launch of this build, each `localStorage` copy of a
+  `localStore` key is merged into `falconscout_local` and removed, but only after
+  IndexedDB has committed it. If IndexedDB is unavailable (blocked storage, some
+  private modes), the copies stay in localStorage and nothing is removed. No
+  manual step.
+- Rolling back to an older build hides queued work until the new build runs
+  again, because the older build reads `localStorage`. Nothing is deleted: the
+  IndexedDB copy stays. Do not roll back mid-event.

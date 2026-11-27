@@ -11,9 +11,13 @@ import {
   clearMySubmissions, type LocalSubmission,
 } from "./submissionStore";
 import { ingestQRPayload, getScannedSubmissions, clearScannedSubmissions } from "./scannedDataStore";
+import { __resetLocalStoreForTests, readLocal } from "./localStore";
 
-// jsdom supplies localStorage; both modules persist through it.
-beforeEach(() => localStorage.clear());
+// jsdom supplies localStorage; both modules persist through localStore.ts.
+beforeEach(() => {
+  localStorage.clear();
+  __resetLocalStoreForTests();
+});
 
 function submission(fieldCount: number, stringHeavy = false): LocalSubmission {
   const data: Record<string, unknown> = { _matchPrefix: "qm", _matchNumber: 12 };
@@ -184,12 +188,12 @@ describe("corrupt reassembly", () => {
     });
 
     expect(last.status).toBe("corrupt");
-    expect(JSON.parse(localStorage.getItem("falconscout_scanned_submissions") ?? "[]")).toHaveLength(0);
+    expect(getScannedSubmissions()).toHaveLength(0);
 
     // Rescanning the code that read badly completes the submission.
     const fixed = ingestQRPayload(chunks[lastIndex].payload);
     expect(fixed.status).toBe("complete");
-    expect(JSON.parse(localStorage.getItem("falconscout_scanned_submissions") ?? "[]")).toHaveLength(1);
+    expect(getScannedSubmissions()).toHaveLength(1);
   });
 
   test("a single-chunk code with unparseable data is corrupt, not complete", () => {
@@ -198,6 +202,19 @@ describe("corrupt reassembly", () => {
       e: "e", i: 0, n: 1, d: "{not json",
     });
     expect(ingestQRPayload(bad).status).toBe("corrupt");
-    expect(JSON.parse(localStorage.getItem("falconscout_scanned_submissions") ?? "[]")).toHaveLength(0);
+    expect(getScannedSubmissions()).toHaveLength(0);
+  });
+
+  test("a partial scan does not mutate a chunk buffer object read from the store earlier", () => {
+    const chunks = toQRChunks(submission(120, true));
+    expect(chunks.length).toBeGreaterThan(2); // the scan must still be partial after chunk 1
+    ingestQRPayload(chunks[0].payload);
+    // readLocal returns the store's own object, so any in-place edit shows up here.
+    const earlier = readLocal<Record<string, { chunks: Record<number, string> }>>(
+      "falconscout_chunk_buffers", {},
+    );
+    const before = JSON.stringify(earlier);
+    ingestQRPayload(chunks[1].payload);
+    expect(JSON.stringify(earlier)).toBe(before);
   });
 });

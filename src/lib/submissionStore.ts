@@ -1,7 +1,7 @@
 /**
  * submissionStore.ts
  *
- * Persists scouting form submissions locally (localStorage) so QR codes can
+ * Persists scouting form submissions locally (IndexedDB via localStore.ts) so QR codes can
  * be generated at any time — even fully offline.
  *
  * Submissions are stored under the key `falconscout_my_submissions` as a
@@ -27,6 +27,8 @@
  * submissions distinct within one event.
  */
 
+import { readLocal, removeLocal, updateLocal } from "./localStore";
+
 export interface LocalSubmission {
   id: string;
   matchNumber: number;
@@ -48,37 +50,24 @@ export const MAX_CHUNK_CHARS = 800; // conservative QR capacity (works at any EC
 // ── CRUD ──────────────────────────────────────────────────────────────────────
 
 export function getMySubmissions(): LocalSubmission[] {
-  try {
-    const raw = localStorage.getItem(STORE_KEY);
-    return raw ? (JSON.parse(raw) as LocalSubmission[]) : [];
-  } catch { return []; }
+  return readLocal<LocalSubmission[]>(STORE_KEY, []);
 }
 
-export function saveMySubmission(sub: LocalSubmission): void {
-  try {
-    const all = getMySubmissions();
-    // Deduplicate by id
-    const filtered = all.filter((s) => s.id !== sub.id);
-    // Newest first, trim to max
-    const next = [sub, ...filtered].slice(0, MAX_KEEP);
-    localStorage.setItem(STORE_KEY, JSON.stringify(next));
-  } catch { /* quota */ }
+/** Resolves false if the device could not persist the submission (quota, blocked storage). */
+export function saveMySubmission(sub: LocalSubmission): Promise<boolean> {
+  // Deduplicate by id, newest first, trim to max
+  return updateLocal<LocalSubmission[]>(STORE_KEY, [], (subs) =>
+    [sub, ...subs.filter((s) => s.id !== sub.id)].slice(0, MAX_KEEP));
 }
 
 export function deleteMySubmission(id: string): void {
-  try {
-    const next = getMySubmissions().filter((s) => s.id !== id);
-    localStorage.setItem(STORE_KEY, JSON.stringify(next));
-  } catch { /* quota */ }
+  void updateLocal<LocalSubmission[]>(STORE_KEY, [], (subs) => subs.filter((s) => s.id !== id));
 }
 
 /** Clears one event's submissions, or everything when no event is given. */
 export function clearMySubmissions(eventKey?: string): void {
-  if (!eventKey) { localStorage.removeItem(STORE_KEY); return; }
-  try {
-    const next = getMySubmissions().filter((s) => s.eventKey !== eventKey);
-    localStorage.setItem(STORE_KEY, JSON.stringify(next));
-  } catch { /* quota */ }
+  if (!eventKey) { void removeLocal(STORE_KEY); return; }
+  void updateLocal<LocalSubmission[]>(STORE_KEY, [], (subs) => subs.filter((s) => s.eventKey !== eventKey));
 }
 
 // ── QR chunking ───────────────────────────────────────────────────────────────

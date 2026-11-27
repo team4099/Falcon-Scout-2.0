@@ -14,17 +14,23 @@ import {
   getOfflineQueue,
   getTotalPendingOps,
 } from "./offlineQueue";
+import { __resetLocalStoreForTests } from "./localStore";
 
-beforeEach(() => localStorage.clear());
+beforeEach(() => {
+  localStorage.clear();
+  __resetLocalStoreForTests();
+});
 
 describe("form submission queue", () => {
-  test("preserves a caller-supplied offlineId as the server key", () => {
+  test("preserves a caller-supplied offlineId as the server key", async () => {
     // The UUID an online submit already sent before it failed mid-flight.
     const sent = "11111111-2222-3333-4444-555555555555";
-    enqueueOfflineSubmission({
+    const { offlineId, saved } = enqueueOfflineSubmission({
       templateId: "t", eventKey: "e", matchNumber: 1, teamNumber: 4099,
       data: "{}", offlineId: sent,
     });
+    expect(offlineId).toBe(sent);
+    await expect(saved).resolves.toBe(true);
 
     const [entry] = getOfflineQueue();
     // This is the field the sync loop must send.
@@ -34,10 +40,11 @@ describe("form submission queue", () => {
   });
 
   test("generates its own key when the caller has none", () => {
-    enqueueOfflineSubmission({
+    const { offlineId } = enqueueOfflineSubmission({
       templateId: "t", eventKey: "e", matchNumber: 1, teamNumber: 4099, data: "{}",
     });
     const [entry] = getOfflineQueue();
+    expect(offlineId).toBe(entry.id);
     expect(entry.offlineId).toBe(entry.id);
   });
 });

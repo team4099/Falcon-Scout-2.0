@@ -5,6 +5,8 @@ import { ConvexHttpClient } from 'convex/browser'
 import { AppProviders } from './providers'
 import { Toaster } from "@/components/ui/sonner"
 import { idbEvictExpired, lsEvictExpired } from '@/lib/persistentCache'
+import { hydrateLocalStore, type LocalBackend } from '@/lib/localStore'
+import { watchLocalStore } from '@/lib/localSaveToasts'
 import { useRegisterSW } from 'virtual:pwa-register/react'
 import { toast } from 'sonner'
 import './index.css'
@@ -37,6 +39,13 @@ function PWAUpdatePrompt() {
     }
   }, [needRefresh, updateServiceWorker]);
 
+  return null;
+}
+
+// Reports failed local saves for the life of the app. It sits after <Toaster />
+// in the tree so that its effect runs after the Toaster subscribes.
+function LocalStoreToasts({ backend }: { backend: LocalBackend }) {
+  useEffect(() => watchLocalStore(backend), [backend]);
   return null;
 }
 
@@ -175,13 +184,20 @@ const container = rootEl as RootContainer;
 if (!container._reactRoot) {
   container._reactRoot = createRoot(container);
 }
-container._reactRoot.render(
-  <StrictMode>
-    <AppProviders>
-      <RouterProvider router={router} />
-      <Toaster />
-      <PWAUpdatePrompt />
-    </AppProviders>
-  </StrictMode>,
-)
+// Offline work lives in IndexedDB behind localStore.ts's synchronous mirror.
+// Load it before the first render so no queue is read while still empty.
+// hydrateLocalStore never rejects: on failure the app runs on localStorage.
+const root = container._reactRoot;
+void hydrateLocalStore().then((backend) => {
+  root.render(
+    <StrictMode>
+      <AppProviders>
+        <RouterProvider router={router} />
+        <Toaster />
+        <LocalStoreToasts backend={backend} />
+        <PWAUpdatePrompt />
+      </AppProviders>
+    </StrictMode>,
+  )
+});
 

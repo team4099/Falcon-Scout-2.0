@@ -29,6 +29,14 @@ import { useOfflineSync } from "@/hooks/useOfflineSync";
 import { useEventPack } from "@/hooks/useEventPack";
 import { fetchTBAEventTeams, fetchTBAEventAlliances, type TBATeam, type TBAAlliance } from "@/lib/api";
 import { compressImageFile } from "@/lib/imageCompress";
+import { confirmSaves, unsentSubmitNotice, type SubmitNotice } from "@/lib/saveOutcome";
+
+/** Shows a notice from unsentSubmitNotice. The icon is for the offline success only. */
+function showSubmitNotice(notice: SubmitNotice): void {
+  if (notice.level === "success") toast.success(notice.message, { icon: "📶" });
+  else if (notice.level === "warning") toast.warning(notice.message);
+  else toast.error(notice.message);
+}
 
 // ──────────────────────────────────────────────
 // Counter widget
@@ -754,14 +762,17 @@ export default function ScoutMatchPage() {
       },
       submittedAt: Date.now(),
     };
-    saveMySubmission(localSub);
+    // Starts the My QR Codes copy now and runs it beside the network submit.
+    // A failed save raises the global local-save toast, so this result only
+    // decides which of the messages below is honest.
+    const localCopySaved = saveMySubmission(localSub);
 
     setSubmitting(true);
     try {
       if (!navigator.onLine) {
-        enqueueOfflineSubmission({ ...payload, offlineId });
+        const queue = enqueueOfflineSubmission({ ...payload, offlineId });
         refreshCounts();
-        toast.success("Saved offline — will sync when connection returns.", { icon: "📶" });
+        showSubmitNotice(unsentSubmitNotice("offline", await confirmSaves(localCopySaved, queue.saved)));
       } else {
         await submitForm({
           templateId: template._id as Id<"formTemplates">,
@@ -786,9 +797,9 @@ export default function ScoutMatchPage() {
       setMatchNumber((m) => m + 1);
       setMatchPrefix("qm");
     } catch {
-      toast.error("Submission failed — saved offline instead.");
-      enqueueOfflineSubmission({ ...payload, offlineId });
+      const queue = enqueueOfflineSubmission({ ...payload, offlineId });
       refreshCounts();
+      showSubmitNotice(unsentSubmitNotice("submit-failed", await confirmSaves(localCopySaved, queue.saved)));
     } finally {
       setSubmitting(false);
     }

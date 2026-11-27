@@ -1,7 +1,7 @@
 /**
  * scannedDataStore.ts
  *
- * Stores QR-scanned scouting submissions locally and handles:
+ * Stores QR-scanned scouting submissions locally (IndexedDB via localStore.ts) and handles:
  *   1. Chunk reassembly  — multi-QR submissions are buffered until all
  *      chunks arrive, then merged into a single ScannedSubmission.
  *   2. Deduplication     — a submission ID that already exists in either
@@ -21,6 +21,7 @@
  */
 
 import { getMySubmissions } from "./submissionStore";
+import { readLocal, removeLocal, updateLocal } from "./localStore";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -76,16 +77,12 @@ const CHUNK_BUF_TTL_MS = 1000 * 60 * 30; // 30 min — discard stale partial sca
 // ── Scanned submissions store ─────────────────────────────────────────────────
 
 export function getScannedSubmissions(): ScannedSubmission[] {
-  try {
-    const raw = localStorage.getItem(SCANNED_KEY);
-    return raw ? (JSON.parse(raw) as ScannedSubmission[]) : [];
-  } catch { return []; }
+  return readLocal<ScannedSubmission[]>(SCANNED_KEY, []);
 }
 
-function saveScannedSubmissions(subs: ScannedSubmission[]): void {
-  try {
-    localStorage.setItem(SCANNED_KEY, JSON.stringify(subs.slice(0, MAX_SCANNED)));
-  } catch { /* quota */ }
+/** One read-modify-write of the scanned list, keeping at most MAX_SCANNED entries. */
+function updateScannedSubmissions(fn: (subs: ScannedSubmission[]) => ScannedSubmission[]): void {
+  void updateLocal<ScannedSubmission[]>(SCANNED_KEY, [], (subs) => fn(subs).slice(0, MAX_SCANNED));
 }
 
 export function updateScannedStatus(
@@ -93,46 +90,61 @@ export function updateScannedStatus(
   status: UploadStatus,
   convexId?: string
 ): void {
-  const subs = getScannedSubmissions().map((s) =>
+  updateScannedSubmissions((subs) => subs.map((s) =>
     s.id === id ? { ...s, uploadStatus: status, ...(convexId ? { convexId } : {}) } : s
-  );
-  saveScannedSubmissions(subs);
+  ));
 }
 
 export function deleteScannedSubmission(id: string): void {
-  saveScannedSubmissions(getScannedSubmissions().filter((s) => s.id !== id));
+  updateScannedSubmissions((subs) => subs.filter((s) => s.id !== id));
 }
 
 /** Clears one event's scans, or everything when no event is given. */
 export function clearScannedSubmissions(eventKey?: string): void {
-  if (!eventKey) { localStorage.removeItem(SCANNED_KEY); return; }
-  saveScannedSubmissions(getScannedSubmissions().filter((s) => s.eventKey !== eventKey));
+  if (!eventKey) { void removeLocal(SCANNED_KEY); return; }
+  updateScannedSubmissions((subs) => subs.filter((s) => s.eventKey !== eventKey));
 }
 
 // ── Chunk buffer ──────────────────────────────────────────────────────────────
 
 function getChunkBuffers(): Record<string, ChunkBuffer> {
-  try {
-    const raw = localStorage.getItem(CHUNK_BUF_KEY);
-    return raw ? (JSON.parse(raw) as Record<string, ChunkBuffer>) : {};
-  } catch { return {}; }
+  return readLocal<Record<string, ChunkBuffer>>(CHUNK_BUF_KEY, {});
 }
 
-function saveChunkBuffers(bufs: Record<string, ChunkBuffer>): void {
-  try {
-    localStorage.setItem(CHUNK_BUF_KEY, JSON.stringify(bufs));
-  } catch { /* quota */ }
+/** One read-modify-write of the chunk buffers. `fn` must be pure and return a new object. */
+function updateChunkBuffers(fn: (bufs: Record<string, ChunkBuffer>) => Record<string, ChunkBuffer>): void {
+  void updateLocal<Record<string, ChunkBuffer>>(CHUNK_BUF_KEY, {}, fn);
 }
 
 /** Remove chunk buffers that are stale (> 30 min old with missing chunks). */
 export function evictStaleChunkBuffers(): void {
-  const bufs = getChunkBuffers();
   const now = Date.now();
-  const fresh: Record<string, ChunkBuffer> = {};
-  for (const [id, buf] of Object.entries(bufs)) {
-    if (now - buf.firstSeenAt < CHUNK_BUF_TTL_MS) fresh[id] = buf;
-  }
-  saveChunkBuffers(fresh);
+  updateChunkBuffers((bufs) => {
+    const fresh: Record<string, ChunkBuffer> = {};
+    for (const [id, buf] of Object.entries(bufs)) {
+      if (now - buf.firstSeenAt < CHUNK_BUF_TTL_MS) fresh[id] = buf;
+    }
+    return fresh;
+  });
+}
+
+/** The buffers with one more chunk for this scan. Builds new objects; the ones it was given are not edited. */
+function withChunk(bufs: Record<string, ChunkBuffer>, env: QREnvelope, now: number): Record<string, ChunkBuffer> {
+  const existing = bufs[env.id];
+  const buf: ChunkBuffer = existing
+    ? { ...existing, chunks: { ...existing.chunks, [env.i]: env.d } }
+    : {
+      id: env.id,
+      templateId: env.tid,
+      matchNumber: env.m,
+      compLevel: env.cl,
+      teamNumber: env.t,
+      eventKey: env.e,
+      chunks: { [env.i]: env.d },
+      total: env.n,
+      firstSeenAt: now,
+    };
+  return { ...bufs, [env.id]: buf };
 }
 
 // ── Deduplication check ───────────────────────────────────────────────────────
@@ -202,28 +214,17 @@ export function ingestQRPayload(raw: string): IngestResult {
       scannedAt: Date.now(),
       uploadStatus: "pending",
     };
-    saveScannedSubmissions([sub, ...getScannedSubmissions()]);
+    updateScannedSubmissions((subs) => [sub, ...subs]);
     return { status: "complete", submission: sub };
   }
 
   // ── Multi-chunk buffering ───────────────────────────────────────────────
   if (isDuplicate(env.id)) return { status: "duplicate" };
 
-  const bufs = getChunkBuffers();
-  const buf: ChunkBuffer = bufs[env.id] ?? {
-    id: env.id,
-    templateId: env.tid,
-    matchNumber: env.m,
-    compLevel: env.cl,
-    teamNumber: env.t,
-    eventKey: env.e,
-    chunks: {},
-    total: env.n,
-    firstSeenAt: Date.now(),
-  };
-  buf.chunks[env.i] = env.d;
-  bufs[env.id] = buf;
-  saveChunkBuffers(bufs);
+  // One read-modify-write adds this chunk. The buffer read back is this tab's view, which includes the chunk just added.
+  const now = Date.now();
+  updateChunkBuffers((bufs) => withChunk(bufs, env, now));
+  const buf = getChunkBuffers()[env.id];
 
   const received = Object.keys(buf.chunks).length;
   if (received < buf.total) {
@@ -244,8 +245,11 @@ export function ingestQRPayload(raw: string): IngestResult {
   }
 
   // Reassembled cleanly — drop the buffer.
-  delete bufs[env.id];
-  saveChunkBuffers(bufs);
+  updateChunkBuffers((bufs) => {
+    const next = { ...bufs };
+    delete next[env.id];
+    return next;
+  });
 
   if (isDuplicate(env.id)) return { status: "duplicate" };
 
@@ -263,6 +267,6 @@ export function ingestQRPayload(raw: string): IngestResult {
     scannedAt: Date.now(),
     uploadStatus: "pending",
   };
-  saveScannedSubmissions([sub, ...getScannedSubmissions()]);
+  updateScannedSubmissions((subs) => [sub, ...subs]);
   return { status: "complete", submission: sub };
 }

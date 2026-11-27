@@ -1,5 +1,7 @@
-// Offline queue for Convex mutations when network is unavailable
-// Uses localStorage as a simple persistent queue (IndexedDB can be swapped in later)
+// Offline queues for Convex mutations. Each queue is a JSON array kept in
+// IndexedDB through localStore.ts. The reads below are synchronous.
+
+import { readLocal, removeLocal, updateLocal } from "./localStore";
 
 // ── Form submission queue ──────────────────────────────────────────────────────
 
@@ -18,23 +20,18 @@ export interface OfflineSubmission {
 const QUEUE_KEY = "falconscout_offline_queue";
 
 export function getOfflineQueue(): OfflineSubmission[] {
-  try {
-    const raw = localStorage.getItem(QUEUE_KEY);
-    return raw ? (JSON.parse(raw) as OfflineSubmission[]) : [];
-  } catch {
-    return [];
-  }
+  return readLocal<OfflineSubmission[]>(QUEUE_KEY, []);
 }
 
 /** Enqueue a form submission for later sync.
  *  Pass `offlineId` to reuse a UUID that was already sent to the server
- *  (e.g. when a live submit fails mid-flight). */
+ *  (e.g. when a live submit fails mid-flight). `saved` resolves false if the
+ *  device could not persist the queue. */
 export function enqueueOfflineSubmission(
   // offlineId must be omitted from the base type as well: intersecting a
   // required property with an optional one leaves it required.
   submission: Omit<OfflineSubmission, "id" | "timestamp" | "offlineId"> & { offlineId?: string }
-): string {
-  const queue = getOfflineQueue();
+): { offlineId: string; saved: Promise<boolean> } {
   const id = crypto.randomUUID();
   const entry: OfflineSubmission = {
     ...submission,
@@ -42,18 +39,16 @@ export function enqueueOfflineSubmission(
     offlineId: submission.offlineId ?? id, // reuse caller's key or generate one
     timestamp: Date.now(),
   };
-  queue.push(entry);
-  localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
-  return entry.offlineId;
+  const saved = updateLocal<OfflineSubmission[]>(QUEUE_KEY, [], (queue) => [...queue, entry]);
+  return { offlineId: entry.offlineId, saved };
 }
 
 export function dequeueOfflineSubmission(id: string): void {
-  const queue = getOfflineQueue().filter((s) => s.id !== id);
-  localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
+  void updateLocal<OfflineSubmission[]>(QUEUE_KEY, [], (queue) => queue.filter((s) => s.id !== id));
 }
 
 export function clearOfflineQueue(): void {
-  localStorage.removeItem(QUEUE_KEY);
+  void removeLocal(QUEUE_KEY);
 }
 
 // ── Kanban mutation queue ──────────────────────────────────────────────────────
@@ -71,29 +66,21 @@ type KanbanOpInput =
 const KANBAN_QUEUE_KEY = "falconscout_kanban_queue";
 
 export function getKanbanQueue(): KanbanOp[] {
-  try {
-    const raw = localStorage.getItem(KANBAN_QUEUE_KEY);
-    return raw ? (JSON.parse(raw) as KanbanOp[]) : [];
-  } catch {
-    return [];
-  }
+  return readLocal<KanbanOp[]>(KANBAN_QUEUE_KEY, []);
 }
 
 export function enqueueKanbanOp(op: KanbanOpInput): string {
-  const queue = getKanbanQueue();
   const entry = { ...op, id: crypto.randomUUID(), ts: Date.now() } as KanbanOp;
-  queue.push(entry);
-  localStorage.setItem(KANBAN_QUEUE_KEY, JSON.stringify(queue));
+  void updateLocal<KanbanOp[]>(KANBAN_QUEUE_KEY, [], (queue) => [...queue, entry]);
   return entry.id;
 }
 
 export function dequeueKanbanOp(id: string): void {
-  const queue = getKanbanQueue().filter((op) => op.id !== id);
-  localStorage.setItem(KANBAN_QUEUE_KEY, JSON.stringify(queue));
+  void updateLocal<KanbanOp[]>(KANBAN_QUEUE_KEY, [], (queue) => queue.filter((op) => op.id !== id));
 }
 
 export function clearKanbanQueue(): void {
-  localStorage.removeItem(KANBAN_QUEUE_KEY);
+  void removeLocal(KANBAN_QUEUE_KEY);
 }
 
 // ── Pit duty check-in queue ───────────────────────────────────────────────────
@@ -115,30 +102,25 @@ export interface PitDutyOp {
 const PIT_DUTY_QUEUE_KEY = "falconscout_pit_duty_queue";
 
 export function getPitDutyQueue(): PitDutyOp[] {
-  try {
-    const raw = localStorage.getItem(PIT_DUTY_QUEUE_KEY);
-    return raw ? (JSON.parse(raw) as PitDutyOp[]) : [];
-  } catch {
-    return [];
-  }
+  return readLocal<PitDutyOp[]>(PIT_DUTY_QUEUE_KEY, []);
 }
 
 /** Queue a check-in state for a rotation, replacing any pending entry for it. */
 export function enqueuePitDutyOp(op: { eventKey: string; rotationId: string; reported: boolean }): string {
   const entry: PitDutyOp = { ...op, id: crypto.randomUUID(), ts: Date.now() };
-  const queue = getPitDutyQueue().filter((q) => q.rotationId !== op.rotationId);
-  queue.push(entry);
-  localStorage.setItem(PIT_DUTY_QUEUE_KEY, JSON.stringify(queue));
+  void updateLocal<PitDutyOp[]>(PIT_DUTY_QUEUE_KEY, [], (queue) => [
+    ...queue.filter((q) => q.rotationId !== op.rotationId),
+    entry,
+  ]);
   return entry.id;
 }
 
 export function dequeuePitDutyOp(id: string): void {
-  const queue = getPitDutyQueue().filter((op) => op.id !== id);
-  localStorage.setItem(PIT_DUTY_QUEUE_KEY, JSON.stringify(queue));
+  void updateLocal<PitDutyOp[]>(PIT_DUTY_QUEUE_KEY, [], (queue) => queue.filter((op) => op.id !== id));
 }
 
 export function clearPitDutyQueue(): void {
-  localStorage.removeItem(PIT_DUTY_QUEUE_KEY);
+  void removeLocal(PIT_DUTY_QUEUE_KEY);
 }
 
 // ── Own-submission delete queue ───────────────────────────────────────────────
@@ -150,29 +132,16 @@ export function clearPitDutyQueue(): void {
 const DELETE_QUEUE_KEY = "falconscout_delete_queue";
 
 export function getDeleteQueue(): string[] {
-  try {
-    const raw = localStorage.getItem(DELETE_QUEUE_KEY);
-    return raw ? (JSON.parse(raw) as string[]) : [];
-  } catch {
-    return [];
-  }
+  return readLocal<string[]>(DELETE_QUEUE_KEY, []);
 }
 
 export function enqueueSubmissionDelete(offlineId: string): void {
-  localStorage.setItem(
-    QUEUE_KEY,
-    JSON.stringify(getOfflineQueue().filter((s) => s.offlineId !== offlineId)),
-  );
-  const queue = getDeleteQueue();
-  if (!queue.includes(offlineId)) queue.push(offlineId);
-  localStorage.setItem(DELETE_QUEUE_KEY, JSON.stringify(queue));
+  void updateLocal<OfflineSubmission[]>(QUEUE_KEY, [], (queue) => queue.filter((s) => s.offlineId !== offlineId));
+  void updateLocal<string[]>(DELETE_QUEUE_KEY, [], (queue) => (queue.includes(offlineId) ? queue : [...queue, offlineId]));
 }
 
 export function dequeueSubmissionDelete(offlineId: string): void {
-  localStorage.setItem(
-    DELETE_QUEUE_KEY,
-    JSON.stringify(getDeleteQueue().filter((id) => id !== offlineId)),
-  );
+  void updateLocal<string[]>(DELETE_QUEUE_KEY, [], (queue) => queue.filter((id) => id !== offlineId));
 }
 
 export function getTotalPendingOps(): number {

@@ -170,6 +170,10 @@ export function lsEvictExpired(): void {
  * These all happen to share the `falconscout_` prefix with the cache keys,
  * so the wipe below matches on cache prefixes only and treats this list as a
  * second, explicit guard.
+ *
+ * The first seven keys now live in the `falconscout_local` IndexedDB
+ * (localStore.ts), which clearAllCache never touches. A localStorage entry
+ * under one of those names exists only before migration, so it stays listed.
  */
 const NEVER_CLEAR = new Set([
   "falconscout_offline_queue",        // scouting submissions awaiting sync
