@@ -10,6 +10,12 @@
       ],
       "port": 5173,
       "autoPort": true
+    },
+    {
+      "name": "falconscout-preview",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": ["vite", "preview", "--port", "4173", "--strictPort"],
+      "port": 4173
     }
   ]
 }

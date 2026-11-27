@@ -1,5 +1,7 @@
 ﻿import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
+import type { QueryCtx } from "./_generated/server";
+import type { Id } from "./_generated/dataModel";
 import { canViewEvent, eventViewerId, requireAdmin } from "./adminAuth";
 
 // -- Pit Scouting Assignments -------------------------------------------------
@@ -17,18 +19,23 @@ export const listPitScoutingTeams = query({
   },
 });
 
+/** The TBA teams one scout pit-scouts at an event ([] when none). */
+export async function scoutPitTeams(ctx: QueryCtx, eventKey: string, userId: Id<"users">) {
+  const all = await ctx.db
+    .query("pitScoutingTeams")
+    .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
+    .collect();
+  return all.filter((t) => t.scoutIds.includes(userId));
+}
+
 /** All TBA team assignments for the current user at this event */
 export const getMyPitScoutingTeam = query({
   args: { eventKey: v.string() },
   handler: async (ctx, { eventKey }) => {
     const userId = await eventViewerId(ctx, eventKey);
     if (!userId) return null;
-    const all = await ctx.db
-      .query("pitScoutingTeams")
-      .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
-      .collect();
     // Return all teams this user is assigned to (may be more than one)
-    const mine = all.filter((t) => t.scoutIds.includes(userId));
+    const mine = await scoutPitTeams(ctx, eventKey, userId);
     return mine.length > 0 ? mine : null;
   },
 });

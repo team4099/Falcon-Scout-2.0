@@ -161,10 +161,11 @@ export function lsEvictExpired(): void {
 }
 
 /**
- * Keys that hold user-generated data rather than re-fetchable cache.
+ * Keys that hold user-generated data, or a value offline paths cannot rebuild.
  * Clearing any of these loses work: queued submissions never reach Convex,
  * QR codes can no longer be regenerated, and dropping the viewer cache
- * disables the offline sign-in path in App.tsx.
+ * disables the offline sign-in path in App.tsx. Dropping the admin event key
+ * would leave the offline event pack with no event to look up.
  *
  * These all happen to share the `falconscout_` prefix with the cache keys,
  * so the wipe below matches on cache prefixes only and treats this list as a
@@ -180,6 +181,7 @@ const NEVER_CLEAR = new Set([
   "falconscout_chunk_buffers",        // partially scanned multi-code submissions
   "falconscout_viewer_cache",         // required for offline sign-in
   "falconscout_ui",                   // admin mode and other UI prefs
+  "falconscout_convex_current_event", // admin event key, read offline by useEventPack
 ]);
 
 /** Prefixes that only ever hold re-fetchable cached responses. */

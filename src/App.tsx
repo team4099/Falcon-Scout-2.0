@@ -40,6 +40,8 @@ import {
   DollarSign,
 } from "lucide-react";
 import { useOfflineSync } from "@/hooks/useOfflineSync";
+import { useEventPackSync } from "@/hooks/useEventPack";
+import { clearAllPacks, withTimeout } from "@/lib/eventPack";
 import { useBackendReachable } from "@/hooks/useBackendReachable";
 import { useUIStore } from "@/store/uiStore";
 
@@ -248,6 +250,8 @@ function AuthenticatedApp() {
   const myEvents = useCached(useQuery(api.events.listEvents), "my_events");
   const locked = !!myEvents?.isGuest && !myEvents.events.some((e) => e.eventKey === currentEvent?.eventKey);
   const { totalPending, lastSyncedAt, markSynced } = useOfflineSync();
+  // Offline copy of this event's assignments, schedule and forms (src/lib/eventPack.ts).
+  useEventPackSync();
   // isOnline from useOfflineSync is navigator.onLine only, which reports
   // "online" on a venue network that can't reach Convex. Use the real
   // connection state for anything the scout reads as "my data is safe".
@@ -306,7 +310,15 @@ function AuthenticatedApp() {
     // Scouts to a guest is misleading and invites errors.
     setAdminMode(false);
     setViewEvent(null); // likewise: the next account must start on the current event
-    await signOut();
+    // The offline event pack is per scout; the next account must not see it.
+    // Best effort: a blocked IndexedDB (another tab mid-upgrade) must not stop
+    // sign-out, and visiblePack already hides other scouts' packs. So wait at
+    // most 1.5 s for the clear, then always sign out.
+    try {
+      await withTimeout(clearAllPacks(), 1500);
+    } finally {
+      await signOut();
+    }
     navigate("/login");
   }
 

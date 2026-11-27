@@ -1,8 +1,8 @@
 import { useState, useEffect, useMemo } from "react";
 import { useUIStore } from "@/store/uiStore";
-import { useQuery } from "convex/react";
+import { useAdminEvent, useCurrentEvent } from "@/hooks/useCurrentEvent";
 import { useCached } from "@/hooks/useCached";
-import { useCurrentEvent } from "@/hooks/useCurrentEvent";
+import { useEventPack } from "@/hooks/useEventPack";
 import { useEventTeamData } from "@/hooks/useEventTeamData";
 import { api } from "../../convex/_generated/api";
 import { Input } from "@/components/ui/input";
@@ -21,7 +21,7 @@ import type { TeamEpa } from "@/lib/epa";
 import { ExternalLink, Search, FileText, TrendingUp, Clock, CalendarCheck, Trophy, CalendarDays, Rows3, Table2, Columns3, EyeOff, Eye } from "lucide-react";
 import TeamDetailPanel from "@/pages/TeamDetailPanel";
 import { useSharedPicklistNotes } from "@/hooks/usePicklistNotes";
-import { useMutation } from "convex/react";
+import { useMutation, useQuery } from "convex/react";
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -782,40 +782,58 @@ interface MyAssignment {
   matchNumber: number;
   matchLabel: string;
   position: string;
+  teamNumber?: number | null;
 }
 
 function MyScouting({
   eventKey,
+  ownEvent,
   matchData,
   nowMs,
 }: {
   eventKey: string;
+  /** The viewed event is the admin's, so its pack covers it with no uplink. */
+  ownEvent: boolean;
   matchData: TBAMatch[];
   nowMs: number;
 }) {
-  const assignmentsLive = useQuery(
+  // The working event's pack covers assignments and the schedule offline. Another
+  // event viewed in Settings has no pack, so it reads the server directly.
+  const pack = useEventPack();
+  const viewedLive = useQuery(
     api.schedules.getMyMatchAssignments,
-    eventKey ? { eventKey } : "skip"
+    !ownEvent && eventKey ? { eventKey } : "skip",
   );
-  // useCached so assignments are visible offline from stale localStorage
-  const assignments = (useCached(assignmentsLive, `my_assignments_${eventKey || "none"}`) ?? []) as MyAssignment[];
+  const viewedCached = useCached(viewedLive, `viewed_assignments_${eventKey || "none"}`);
+  const assignments = useMemo<MyAssignment[]>(
+    () => (ownEvent ? pack?.assignments : viewedCached) ?? [],
+    [ownEvent, pack, viewedCached],
+  );
+  const scheduledAt = useMemo(
+    () => new Map<number, number | null>(
+      ownEvent ? (pack?.schedule ?? []).map((m): [number, number | null] => [m.m, m.t ?? null]) : [],
+    ),
+    [ownEvent, pack],
+  );
 
   const upcoming = useMemo(() => {
     if (!assignments.length) return [];
     const matchMap = new Map<number, TBAMatch>();
     for (const m of matchData) matchMap.set(m.match_number, m);
     return assignments
-      .map((a) => ({ assignment: a, match: matchMap.get(a.matchNumber) ?? null }))
-      .filter(({ match }) => !match || !isConsideredPlayed(match, nowMs))
-      .sort((a, b) => {
-        const ta = a.match ? (matchTime(a.match) ?? 9e12) : 9e12;
-        const tb = b.match ? (matchTime(b.match) ?? 9e12) : 9e12;
-        return ta - tb;
+      .map((a) => {
+        const match = matchMap.get(a.matchNumber) ?? null;
+        // TBA's time once loaded, else the pack's scheduled time.
+        const t = match ? matchTime(match) : (scheduledAt.get(a.matchNumber) ?? null);
+        const played = match ? isConsideredPlayed(match, nowMs) : t !== null && nowMs - t * 1000 > 10 * 60 * 1000;
+        return { assignment: a, match, t, played };
       })
+      .filter(({ played }) => !played)
+      .sort((a, b) => (a.t ?? 9e12) - (b.t ?? 9e12))
       .slice(0, 1);
-  }, [assignments, matchData, nowMs]);
+  }, [assignments, matchData, scheduledAt, nowMs]);
 
-  const loading = assignmentsLive === undefined;
+  const loading = ownEvent ? pack === undefined : viewedCached === undefined;
 
   return (
     <div className="rounded-xl border border-border bg-card flex flex-col h-full min-h-0">
@@ -849,11 +867,9 @@ function MyScouting({
             </p>
           </div>
         ) : (
-          upcoming.map(({ assignment, match }) => {
-            const t = match ? matchTime(match) : null;
+          upcoming.map(({ assignment, t, played }) => {
             const ms = t ? t * 1000 - nowMs : null;
             const soon = ms !== null && ms > 0 && ms < 10 * 60 * 1000;
-            const played = match ? isConsideredPlayed(match, nowMs) : false;
             const timeStr = t
               ? new Date(t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
               : null;
@@ -881,6 +897,7 @@ function MyScouting({
                     <span className={`font-semibold ${posColor(assignment.position)}`}>
                       {POS_LABEL[assignment.position] ?? assignment.position}
                     </span>
+                    {assignment.teamNumber != null && <span className="ml-1 font-semibold text-foreground">· Team {assignment.teamNumber}</span>}
                     {timeStr && <span className="ml-1 opacity-70">· {timeStr}</span>}
                   </p>
                 </div>
@@ -902,6 +919,9 @@ export default function DashboardPage() {
   const syncRoster = useMutation(api.forms.syncEventTeamRoster);
   const currentEvent = useCurrentEvent();
   const eventKey = currentEvent?.eventKey ?? "";
+  // The admin's event is the one with a pack; a different one viewed in Settings is not.
+  const adminEvent = useAdminEvent();
+  const ownEvent = !!currentEvent && currentEvent.eventKey === adminEvent?.eventKey;
 
   // Submissions, templates, TBA + Statbotics stats: shared with the Picklist.
   const {
@@ -1129,6 +1149,7 @@ export default function DashboardPage() {
             <div className="lg:col-span-1 min-h-[100px]">
               <MyScouting
                 eventKey={eventKey}
+                ownEvent={ownEvent}
                 matchData={matchData}
                 nowMs={nowMs}
               />

@@ -26,6 +26,7 @@ import {
 } from "@/lib/offlineQueue";
 import { saveMySubmission } from "@/lib/submissionStore";
 import { useOfflineSync } from "@/hooks/useOfflineSync";
+import { useEventPack } from "@/hooks/useEventPack";
 import { fetchTBAEventTeams, fetchTBAEventAlliances, type TBATeam, type TBAAlliance } from "@/lib/api";
 import { compressImageFile } from "@/lib/imageCompress";
 
@@ -455,8 +456,11 @@ function FormPicker({
 // Scout Match Entry Page
 // ──────────────────────────────────────────────
 export default function ScoutMatchPage() {
+  // Live when reachable, else the event pack, else the last cached copy.
+  const pack = useEventPack();
+
   const activeTemplatesLive = useQuery(api.forms.listActiveTemplates);
-  const activeTemplates = useCached(activeTemplatesLive, "active_templates");
+  const activeTemplates = useCached(activeTemplatesLive ?? pack?.templates, "active_templates");
 
   const currentEventLive = useQuery(api.events.getCurrentEvent);
   const currentEvent = useCached(currentEventLive, "current_event");
@@ -470,7 +474,7 @@ export default function ScoutMatchPage() {
     currentEvent?.eventKey ? { eventKey: currentEvent.eventKey } : "skip",
   );
   const serverRoster = useCached(
-    serverRosterLive,
+    serverRosterLive ?? pack?.roster ?? undefined,
     `event_team_roster_${currentEvent?.eventKey ?? "none"}`,
   );
 

@@ -31,6 +31,7 @@ beforeEach(() => {
   for (const [k, v] of Object.entries(USER_DATA)) localStorage.setItem(k, v);
   localStorage.setItem("falconscout_cache_tba_teams_2025chcmp", '{"data":[1],"ts":0,"ttl":9e9}');
   localStorage.setItem("falconscout_convex_current_event", '{"data":{},"ts":0}');
+  localStorage.setItem("falconscout_convex_active_templates", '{"data":[],"ts":0}');
 });
 
 describe("clearAllCache", () => {
@@ -44,7 +45,12 @@ describe("clearAllCache", () => {
   test("clears the API and Convex response caches", () => {
     clearAllCache();
     expect(localStorage.getItem("falconscout_cache_tba_teams_2025chcmp")).toBeNull();
-    expect(localStorage.getItem("falconscout_convex_current_event")).toBeNull();
+    expect(localStorage.getItem("falconscout_convex_active_templates")).toBeNull();
+  });
+
+  test("keeps the admin event key, so an offline event-pack lookup still finds its event", () => {
+    clearAllCache();
+    expect(localStorage.getItem("falconscout_convex_current_event")).toBe('{"data":{},"ts":0}');
   });
 
   test("leaves the auth token alone, so clearing does not sign you out", () => {

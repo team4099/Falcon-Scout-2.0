@@ -212,6 +212,21 @@ export default defineSchema({
     updatedAt:      v.number(),
   }).index("by_event", ["eventKey"]),
 
+  // Compact qual schedule, one doc per event. Written only by the internal
+  // matchSchedule.upsertFromTba, which tba.fetchTba calls with TBA's own
+  // response, so no client can write it. `t` is TBA's scheduled `time` (unix
+  // seconds), not predicted_time, which changes constantly.
+  eventMatchSchedules: defineTable({
+    eventKey: v.string(),
+    matches: v.array(v.object({
+      m:    v.number(),                 // qual match number
+      t:    v.optional(v.number()),     // scheduled start, unix seconds
+      red:  v.array(v.number()),        // 3 team numbers
+      blue: v.array(v.number()),        // 3 team numbers
+    })),
+    updatedAt: v.number(),
+  }).index("by_event", ["eventKey"]),
+
   // Per-match scouting slots — 6 positions per match (red1-3, blue1-3)
   matchAssignments: defineTable({
     eventKey: v.string(),

@@ -210,7 +210,7 @@ const fieldValidator = v.object({
 // ──────────────────────────────────────────────
 
 /** Legacy "checklist" templates are dead rows — never surface them. */
-function isLiveTemplate(t: { formType?: string }): boolean {
+export function isLiveTemplate(t: { formType?: string }): boolean {
   return t.formType !== "checklist";
 }
 
@@ -327,16 +327,21 @@ export const getActiveTemplate = query({
   },
 });
 
+/** The forms scouts fill in now: active, and not a dead legacy type. */
+export async function activeLiveTemplates(ctx: QueryCtx) {
+  return (
+    await ctx.db
+      .query("formTemplates")
+      .filter((q) => q.eq(q.field("isActive"), true))
+      .collect()
+  ).filter(isLiveTemplate);
+}
+
 export const listActiveTemplates = query({
   args: {},
   handler: async (ctx) => {
     if (!(await isSignedIn(ctx))) return [];
-    return (
-      await ctx.db
-        .query("formTemplates")
-        .filter((q) => q.eq(q.field("isActive"), true))
-        .collect()
-    ).filter(isLiveTemplate);
+    return await activeLiveTemplates(ctx);
   },
 });
 
@@ -966,6 +971,14 @@ export const deleteSubmissions = mutation({
 // Event Team Roster (validation cache)
 // ──────────────────────────────────────────────
 
+function sortedNumbers(nums: number[]): number[] {
+  return [...nums].sort((a, b) => a - b);
+}
+
+function sameNumbers(a: number[], b: number[]): boolean {
+  return a.length === b.length && a.every((n, i) => n === b[i]);
+}
+
 /**
  * Sync the event team roster from the frontend (populated from TBA data).
  * Called whenever the frontend fetches teams for an event so the backend
@@ -980,32 +993,41 @@ export const syncEventTeamRoster = mutation({
     // Every scout's device calls this in the background, so this is
     // signed-in-only rather than admin-only.
     await requireEventAccess(ctx, eventKey);
+    // Stored sorted, and not rewritten when unchanged: the event pack reads
+    // this table, so a no-op write would re-run every open pack subscription.
+    const sorted = sortedNumbers(teamNumbers);
     const existing = await ctx.db
       .query("eventTeamRosters")
       .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
       .first();
     if (existing) {
-      await ctx.db.patch(existing._id, { teamNumbers, updatedAt: Date.now() });
+      if (sameNumbers(sortedNumbers(existing.teamNumbers), sorted)) return;
+      await ctx.db.patch(existing._id, { teamNumbers: sorted, updatedAt: Date.now() });
     } else {
       await ctx.db.insert("eventTeamRosters", {
         eventKey,
-        teamNumbers,
+        teamNumbers: sorted,
         updatedAt: Date.now(),
       });
     }
   },
 });
 
+/** The event's synced team numbers, or null when none have been synced yet. */
+export async function eventTeamNumbers(ctx: QueryCtx, eventKey: string): Promise<number[] | null> {
+  const roster = await ctx.db
+    .query("eventTeamRosters")
+    .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
+    .first();
+  return roster?.teamNumbers ?? null;
+}
+
 /** Query the cached event team roster (used by frontend for validation). */
 export const getEventTeamRoster = query({
   args: { eventKey: v.string() },
   handler: async (ctx, { eventKey }) => {
     if (!(await canViewEvent(ctx, eventKey))) return null;
-    const roster = await ctx.db
-      .query("eventTeamRosters")
-      .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
-      .first();
-    return roster?.teamNumbers ?? null;
+    return await eventTeamNumbers(ctx, eventKey);
   },
 });
 

@@ -103,6 +103,33 @@ describe("tba.fetchTba", () => {
     fetchMock.mockImplementationOnce(async () => { throw new Error("network"); });
     expect((await scout.action(api.tba.fetchTba, { path: "/team/frc4099" })).status).toBe(502);
   });
+
+  test("a matches response is stored as the event's compact schedule; other paths are not", async () => {
+    const { t, scout } = await setup();
+    const EVENT = "2026vaale1";
+    const teams = (keys: string[]) => ({ team_keys: keys });
+    const matches = [
+      { key: `${EVENT}_sf1m1`, comp_level: "sf", match_number: 1, alliances: { red: teams(["frc1", "frc2", "frc3"]), blue: teams(["frc4", "frc5", "frc6"]) } },
+      { key: `${EVENT}_qm2`, comp_level: "qm", match_number: 2, time: 1_800_000_600, predicted_time: 1_800_000_900, alliances: { red: teams(["frc4099", "frc254", "frc118"]), blue: teams(["frc971", "frc1678", "frc1114"]) } },
+      { key: `${EVENT}_qm1`, comp_level: "qm", match_number: 1, time: 1_800_000_000, alliances: { red: teams(["frc254", "frc1678", "frc971"]), blue: teams(["frc4099", "frc118", "frc1114"]) } },
+    ];
+    fetchMock.mockImplementationOnce(async () => new Response(JSON.stringify(matches), { status: 200 }));
+
+    // The caller still gets TBA's response exactly as before.
+    expect(await scout.action(api.tba.fetchTba, { path: `/event/${EVENT}/matches` })).toEqual({ status: 200, data: matches });
+
+    const rows = await t.run((ctx) => ctx.db.query("eventMatchSchedules").collect());
+    expect(rows).toHaveLength(1);
+    expect(rows[0].eventKey).toBe(EVENT);
+    expect(rows[0].matches).toEqual([
+      { m: 1, t: 1_800_000_000, red: [254, 1678, 971], blue: [4099, 118, 1114] },
+      { m: 2, t: 1_800_000_600, red: [4099, 254, 118], blue: [971, 1678, 1114] },
+    ]);
+
+    // Other endpoints leave the schedule alone.
+    await scout.action(api.tba.fetchTba, { path: `/event/${EVENT}/teams` });
+    expect(await t.run((ctx) => ctx.db.query("eventMatchSchedules").collect())).toHaveLength(1);
+  });
 });
 
 describe("legacy per-user TBA key", () => {

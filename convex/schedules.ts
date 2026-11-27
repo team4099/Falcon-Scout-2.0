@@ -195,16 +195,21 @@ export const listMatchAssignments = query({
   },
 });
 
+/** One scout's match assignment rows for an event. Callers check access first. */
+export async function scoutAssignments(ctx: QueryCtx, eventKey: string, userId: Id<"users">) {
+  return await ctx.db
+    .query("matchAssignments")
+    .withIndex("by_scout_event", (q) => q.eq("scoutId", userId).eq("eventKey", eventKey))
+    .collect();
+}
+
 /** Current user's match assignments for an event */
 export const getMyMatchAssignments = query({
   args: { eventKey: v.string() },
   handler: async (ctx, { eventKey }) => {
     const userId = await eventViewerId(ctx, eventKey);
     if (!userId) return [];
-    return await ctx.db
-      .query("matchAssignments")
-      .withIndex("by_scout_event", (q) => q.eq("scoutId", userId).eq("eventKey", eventKey))
-      .collect();
+    return await scoutAssignments(ctx, eventKey, userId);
   },
 });
 
@@ -369,17 +374,22 @@ export const listPitRotations = query({
   },
 });
 
+/** Pit rotations at an event that include one scout. Callers check access first. */
+export async function scoutPitRotations(ctx: QueryCtx, eventKey: string, userId: Id<"users">) {
+  const all = await ctx.db
+    .query("pitRotations")
+    .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
+    .collect();
+  return all.filter((r) => r.scoutIds.includes(userId));
+}
+
 /** Pit rotations that include the current user */
 export const getMyPitRotations = query({
   args: { eventKey: v.string() },
   handler: async (ctx, { eventKey }) => {
     const userId = await eventViewerId(ctx, eventKey);
     if (!userId) return [];
-    const all = await ctx.db
-      .query("pitRotations")
-      .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
-      .collect();
-    return all.filter((r) => r.scoutIds.includes(userId));
+    return await scoutPitRotations(ctx, eventKey, userId);
   },
 });
 
@@ -460,17 +470,22 @@ export const deletePitRotation = mutation({
 /** Current user's preferences for an event (null if never set) */
 // ── Pit duty check-ins ────────────────────────────────────────────────────────
 
+/** One scout's pit-duty check-ins at an event. Callers check access first. */
+export async function scoutPitCheckIns(ctx: QueryCtx, eventKey: string, userId: Id<"users">) {
+  const rows = await ctx.db
+    .query("pitDutyCheckIns")
+    .withIndex("by_scout_event", (q) => q.eq("scoutId", userId).eq("eventKey", eventKey))
+    .collect();
+  return rows.map((r) => ({ rotationId: r.rotationId, reportedAt: r.reportedAt }));
+}
+
 /** The signed-in scout's pit-duty check-ins at an event. */
 export const getMyPitDutyCheckIns = query({
   args: { eventKey: v.string() },
   handler: async (ctx, { eventKey }) => {
     const userId = await eventViewerId(ctx, eventKey);
     if (!userId) return [];
-    const rows = await ctx.db
-      .query("pitDutyCheckIns")
-      .withIndex("by_scout_event", (q) => q.eq("scoutId", userId).eq("eventKey", eventKey))
-      .collect();
-    return rows.map((r) => ({ rotationId: r.rotationId, reportedAt: r.reportedAt }));
+    return await scoutPitCheckIns(ctx, eventKey, userId);
   },
 });
 

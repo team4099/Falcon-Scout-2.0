@@ -309,3 +309,66 @@ describe("several forms per type, one active", () => {
     ).rejects.toThrow(/Admin access required/i);
   });
 });
+
+describe("syncEventTeamRoster", () => {
+  const ROSTER_EVENT = "2026vaale";
+
+  // Every scout's device syncs the roster in the background, and the event
+  // pack re-runs on any write here, so an unchanged list must not be written.
+  async function rosterSetup() {
+    const t = convexTest(schema, modules);
+    const scoutId = await t.run((ctx) =>
+      ctx.db.insert("users", { name: "Scout", email: "scout@team4099.com" }),
+    );
+    const scout = t.withIdentity({ subject: scoutId, issuer: "test" });
+    const row = () =>
+      t.run((ctx) =>
+        ctx.db.query("eventTeamRosters")
+          .withIndex("by_event", (q) => q.eq("eventKey", ROSTER_EVENT))
+          .first(),
+      );
+    const sync = (teamNumbers: number[]) =>
+      scout.mutation(api.forms.syncEventTeamRoster, { eventKey: ROSTER_EVENT, teamNumbers });
+    return { t, row, sync };
+  }
+
+  test("the first sync stores the teams sorted", async () => {
+    const { row, sync } = await rosterSetup();
+    await sync([4099, 254, 118]);
+    expect((await row())!.teamNumbers).toEqual([118, 254, 4099]);
+  });
+
+  test("the same teams in another order leave the row untouched", async () => {
+    const { row, sync } = await rosterSetup();
+    await sync([4099, 254, 118]);
+    const first = await row();
+    await sync([118, 4099, 254]);
+    const again = await row();
+    expect(again!._id).toBe(first!._id);
+    expect(again!.updatedAt).toBe(first!.updatedAt);
+  });
+
+  test("a legacy unsorted row with the same teams is not rewritten", async () => {
+    const { t, row, sync } = await rosterSetup();
+    await t.run((ctx) =>
+      ctx.db.insert("eventTeamRosters", {
+        eventKey: ROSTER_EVENT, teamNumbers: [4099, 254], updatedAt: 1,
+      }),
+    );
+    await sync([254, 4099]);
+    expect((await row())!.updatedAt).toBe(1);
+  });
+
+  test("a changed list updates the row", async () => {
+    const { t, row, sync } = await rosterSetup();
+    await t.run((ctx) =>
+      ctx.db.insert("eventTeamRosters", {
+        eventKey: ROSTER_EVENT, teamNumbers: [118, 254, 4099], updatedAt: 1,
+      }),
+    );
+    await sync([4099, 254, 118, 971]);
+    const after = await row();
+    expect(after!.updatedAt).toBeGreaterThan(1);
+    expect(after!.teamNumbers).toEqual([118, 254, 971, 4099]);
+  });
+});

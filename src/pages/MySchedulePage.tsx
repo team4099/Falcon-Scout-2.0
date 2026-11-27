@@ -8,6 +8,7 @@ import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { fetchTBAEventMatches } from "@/lib/api";
+import { useEventPack } from "@/hooks/useEventPack";
 import { lsGet, lsGetStale } from "@/lib/persistentCache";
 import { getMySubmissions as getLocalSubmissions } from "@/lib/submissionStore";
 import {
@@ -30,6 +31,7 @@ interface MatchAssignment {
   matchNumber: number;
   matchLabel: string;
   position: Position;
+  teamNumber: number | null;   // resolved server-side from the stored schedule
 }
 
 interface PitRotation {
@@ -78,8 +80,11 @@ function matchSortKey(m: TBAMatch) {
 // Must use the same precedence as the sort key below (actual first), or a
 // played match sorts by when it actually ran while displaying its stale
 // predicted time — which showed Q17 at 1:52 PM sitting below Q16 at 1:56 PM.
-function formatTime(m: TBAMatch): string | null {
-  const ts = m.actual_time ?? m.predicted_time ?? m.time;
+function matchTs(m: TBAMatch): number | null {
+  return m.actual_time ?? m.predicted_time ?? m.time;
+}
+
+function formatTime(ts: number | null): string | null {
   if (!ts) return null;
   return new Date(ts * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 }
@@ -100,7 +105,7 @@ function teamNumberForPosition(match: TBAMatch, position: Position): number | nu
 // scouting complete on submission; pit duty and playoff shifts have no form
 // behind them, so they complete when the scout reports for the shift.
 type UnifiedItem =
-  | { kind: "scout";    assignment: MatchAssignment;    match: TBAMatch | null; sortKey: number; ts: number | null; done: boolean }
+  | { kind: "scout";    assignment: MatchAssignment;    teamNumber: number | null; sortKey: number; ts: number | null; done: boolean }
   | { kind: "pit";      rotation: PitRotation;           sortKey: number; ts: number | null; done: boolean }
   | { kind: "elims";    rotation: PitRotation;           sortKey: number; ts: number | null; done: boolean };
 
@@ -273,24 +278,24 @@ function localDateKey(ts: number): string {
 
 // ── Scouting match card ───────────────────────────────────────────────────────
 
-function ScoutingCard({ assignment, match, done = false }: { assignment: MatchAssignment; match: TBAMatch | null; done?: boolean }) {
+function ScoutingCard({ assignment, teamNumber, ts, done = false }: {
+  assignment: MatchAssignment; teamNumber: number | null; ts: number | null; done?: boolean;
+}) {
   const navigate = useNavigate();
-  const time = match ? formatTime(match) : null;
+  const time = formatTime(ts);
   const isRed = assignment.position.startsWith("red");
   const allianceColor = isRed ? "oklch(0.62 0.22 25)" : "oklch(0.55 0.22 255)";
   const allianceBg    = isRed ? "oklch(0.62 0.22 25 / 14%)" : "oklch(0.55 0.22 255 / 14%)";
   const allianceBord  = isRed ? "oklch(0.62 0.22 25 / 35%)" : "oklch(0.55 0.22 255 / 35%)";
-  const teamNumber = match ? teamNumberForPosition(match, assignment.position) : null;
 
   // Tapping the card opens the match scouting form itself — not the form picker
   // — with match, comp level and team already filled in. The whole point of the
   // tab is to remove that typing. The scout is identified server-side from the
   // signed-in user, so there is no name to pass.
-  const prefix = match && match.comp_level !== "qm" ? "elim" : "qm";
   function open() {
     const q = new URLSearchParams({
       match: String(assignment.matchNumber),
-      prefix,
+      prefix: "qm",
       form: "default",
     });
     if (teamNumber) q.set("team", String(teamNumber));
@@ -781,28 +786,18 @@ export default function MySchedulePage() {
   const allUsersLive   = useQuery(api.users.listUsers) as UserRecord[] | undefined;
   const allUsers       = useCached(allUsersLive, "all_users") as UserRecord[] | undefined;
 
-  const myAssignmentsLive = useQuery(
-    api.schedules.getMyMatchAssignments,
-    eventKey ? { eventKey } : "skip"
-  ) as MatchAssignment[] | undefined;
-  const myAssignments = useCached(myAssignmentsLive, `my_assignments_${eventKey || "none"}`) as MatchAssignment[] | undefined;
-
-  const myPitRotationsLive = useQuery(
-    api.schedules.getMyPitRotations,
-    eventKey ? { eventKey } : "skip"
-  ) as PitRotation[] | undefined;
-  const myPitRotations = useCached(myPitRotationsLive, `my_pit_rotations_${eventKey || "none"}`) as PitRotation[] | undefined;
-
-  // Pre-competition pit scouting assignments (one row per assigned team)
-  const myPitScoutingTeamLive = useQuery(
-    api.pitScouting.getMyPitScoutingTeam,
-    eventKey ? { eventKey } : "skip"
-  ) as PitScoutingAssignment[] | null | undefined;
-  const myPitScoutingTeam = useCached(myPitScoutingTeamLive, `my_pit_scouting_team_${eventKey || "none"}`) as PitScoutingAssignment[] | null | undefined;
+  // Assignments, pit duty, pit scouting, check-ins and the active forms all come
+  // from the event pack (src/lib/eventPack.ts), so this page needs no queries
+  // for them and works with no uplink. undefined = no copy yet; null = the
+  // server holds none for this scout, which reads as an empty schedule.
+  const pack = useEventPack();
+  const myAssignments: MatchAssignment[] | undefined = pack?.assignments;
+  const myPitRotations: PitRotation[] | undefined = pack?.pitRotations;
+  const pitScoutingTeams: PitScoutingAssignment[] = pack?.pitScoutingTeams ?? [];
+  const myPitCheckIns: { rotationId: string; reportedAt: number }[] | undefined = pack?.pitCheckIns;
 
   // Active templates — used to resolve each local submission's formType.
-  const activeTemplatesLive = useQuery(api.forms.listActiveTemplates);
-  const activeTemplates = useCached(activeTemplatesLive, "active_templates") as
+  const activeTemplates = useCached(pack?.templates, "active_templates") as
     | { _id: string; formType?: string }[]
     | undefined;
 
@@ -868,14 +863,6 @@ export default function MySchedulePage() {
   // ── Pit duty check-ins ──────────────────────────────────────────────────────
   const reportPitDuty   = useMutation(api.schedules.reportPitDuty);
   const unreportPitDuty = useMutation(api.schedules.unreportPitDuty);
-
-  const myPitCheckInsLive = useQuery(
-    api.schedules.getMyPitDutyCheckIns,
-    eventKey ? { eventKey } : "skip"
-  ) as { rotationId: string; reportedAt: number }[] | undefined;
-  const myPitCheckIns = useCached(myPitCheckInsLive, `my_pit_checkins_${eventKey || "none"}`) as
-    | { rotationId: string; reportedAt: number }[]
-    | undefined;
 
   // Anything still queued for sync counts straight away, so reporting for duty
   // works with no uplink — the queue is drained by useOfflineSync. `localRev`
@@ -943,6 +930,14 @@ export default function MySchedulePage() {
     return m;
   }, [tbaMatches]);
 
+  // Scheduled times from the pack, used while TBA hasn't loaded.
+  const scheduledAt = useMemo(
+    () => new Map<number, number | null>(
+      (pack?.schedule ?? []).map((m): [number, number | null] => [m.m, m.t ?? null]),
+    ),
+    [pack],
+  );
+
   const assignments = useMemo(() =>
     [...(myAssignments ?? [])].sort((a, b) => a.matchNumber - b.matchNumber),
     [myAssignments]
@@ -965,26 +960,25 @@ export default function MySchedulePage() {
     return nums.size;
   }, [qualRotations]);
 
-  const totalMatches   = tbaMatches.filter(m => m.comp_level === "qm").length;
+  // TBA's qual count once it has loaded; the pack's schedule until then.
+  const totalMatches   = tbaMatches.filter(m => m.comp_level === "qm").length || (pack?.schedule.length ?? 0);
   const scoutingCount  = assignments.length;
   const offCount       = Math.max(0, totalMatches - scoutingCount - pitMatchCount);
-  const loading        = myAssignments === undefined || myPitRotations === undefined;
-  const hasAnything    = scoutingCount > 0 || pitRotations.length > 0 || (Array.isArray(myPitScoutingTeam) && myPitScoutingTeam.length > 0);
+  const loading        = pack === undefined;
+  const hasAnything    = scoutingCount > 0 || pitRotations.length > 0 || pitScoutingTeams.length > 0;
 
   // ── Build unified sorted item list, split upcoming vs completed ────────────
   const { upcomingDays, completedDays, upcomingCount, completedCount } = useMemo(() => {
     const items: UnifiedItem[] = [];
 
-    // Scouting matches — sort by match number (timestamp from TBA)
+    // Scouting matches — sort by match number (timestamp from TBA, else the schedule)
     for (const a of assignments) {
       const match = matchMap[a.matchNumber] ?? null;
-      const ts = match ? (match.actual_time ?? match.predicted_time ?? match.time ?? null) : null;
-      // matchMap only holds quals, so a resolved match is always "qm".
-      const compLevel: "qm" | "elim" = match && match.comp_level !== "qm" ? "elim" : "qm";
-      const teamNumber = match ? teamNumberForPosition(match, a.position) : null;
+      const ts = (match ? matchTs(match) : null) ?? scheduledAt.get(a.matchNumber) ?? null;
+      const teamNumber = a.teamNumber ?? (match ? teamNumberForPosition(match, a.position) : null);
       items.push({
-        kind: "scout", assignment: a, match, sortKey: a.matchNumber, ts,
-        done: isMatchDone(completion, a.matchNumber, compLevel, teamNumber),
+        kind: "scout", assignment: a, teamNumber, sortKey: a.matchNumber, ts,
+        done: isMatchDone(completion, a.matchNumber, "qm", teamNumber),
       });
     }
 
@@ -992,7 +986,7 @@ export default function MySchedulePage() {
     for (const rot of qualRotations) {
       const startM = rot.startMatch ?? 0;
       const startMatch = matchMap[startM] ?? null;
-      const ts = startMatch ? (startMatch.actual_time ?? startMatch.predicted_time ?? startMatch.time ?? null) : null;
+      const ts = (startMatch ? matchTs(startMatch) : null) ?? scheduledAt.get(startM) ?? null;
       items.push({ kind: "pit", rotation: rot, sortKey: startM + 0.1, ts, done: pitDutyDone.has(rot._id) });
     }
 
@@ -1020,10 +1014,9 @@ export default function MySchedulePage() {
       upcomingCount: upcoming.length,
       completedCount: completed.length,
     };
-  }, [assignments, qualRotations, elimsRotation, matchMap, completion, pitDutyDone]);
+  }, [assignments, qualRotations, elimsRotation, matchMap, scheduledAt, completion, pitDutyDone]);
 
   // Pre-competition pit scouting splits per team, same as everything else.
-  const pitScoutingTeams = Array.isArray(myPitScoutingTeam) ? myPitScoutingTeam : [];
   const pitScoutingTodo = pitScoutingTeams.filter(a => !completion.pitTeams.has(a.teamNumber));
   const pitScoutingDone = pitScoutingTeams.filter(a => completion.pitTeams.has(a.teamNumber));
 
@@ -1209,7 +1202,9 @@ export default function MySchedulePage() {
             </div>
             )}
 
-            {tbaLoading && (
+            {/* Only when there are no times to show: with no uplink the TBA call
+                never settles, and the pack's schedule already has them. */}
+            {tbaLoading && !tbaMatches.length && !pack?.schedule.length && (
               <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 12px",
                 borderRadius: 10, background: G_DIM, border: `1px solid ${G_MED}`, fontSize: 12, color: G }}>
                 <Loader2 size={12} style={{ animation: "spin 1s linear infinite" }} />
@@ -1268,7 +1263,7 @@ export default function MySchedulePage() {
                           }}>
                             Scouting
                           </div>
-                          <ScoutingCard assignment={item.assignment} match={item.match} done={item.done} />
+                          <ScoutingCard assignment={item.assignment} teamNumber={item.teamNumber} ts={item.ts} done={item.done} />
                         </div>
                       );
                     }

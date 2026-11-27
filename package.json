@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "codex": "bun install && concurrently \"bunx convex dev\" \"vite\"",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "usage": "node scripts/convex-usage.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.5.0",

@@ -144,7 +144,35 @@ The workflow fails before building if either `VITE_*` secret is missing, rather
 than shipping a bundle that cannot reach a backend.
 
 Convex-side environment variables (set in the Convex dashboard, not GitHub):
-`ADMIN_PASSWORD_HASH`, `AUTH_GOOGLE_ID`, `AUTH_GOOGLE_SECRET`.
+`ADMIN_PASSWORD_HASH`, `AUTH_GOOGLE_ID`, `AUTH_GOOGLE_SECRET`, `TBA_API_KEY`,
+plus `SITE_URL`/`JWT_PRIVATE_KEY`/`JWKS` from `npx @convex-dev/auth --prod`.
+Never set `ALLOW_DEV_LOGIN` on production.
+
+### Usage monitoring
+
+`npm run usage` prints dev + prod usage against the Free plan's caps and
+appends a snapshot to `logs/convex-usage.jsonl`. Free caps are **per team**:
+dev and prod share one 1M-call / 1 GB-I/O allowance. Run it before and after
+each competition day; the difference is what one event day really costs.
+
+### Production cutover (2026-11-26 — not yet done)
+
+Production is moving off the owner-account deployment that hit the Free caps
+to `clean-retriever-406` (team `czhao`, project `falcon-scout-2-0`), starting
+from an empty database. Do the cutover only after the audit fixes in
+`project_specs.md` land:
+
+1. Convex dashboard → `clean-retriever-406` → Settings → **Generate Production
+   Deploy Key** → GitHub repo → Settings → Secrets → replace `CONVEX_DEPLOY_KEY`.
+2. Replace `VITE_CONVEX_URL` / `VITE_CONVEX_SITE_URL` secrets with
+   `https://clean-retriever-406.convex.cloud` / `.convex.site`.
+3. Set the Convex env vars above on `--prod`.
+4. Google Cloud Console → OAuth client → add redirect URI
+   `https://clean-retriever-406.convex.site/api/auth/callback/google`.
+5. Push to `main`, then sign in once and `npm run usage` to confirm prod moves.
+
+Installed PWAs keep the old URL until they load the new bundle — have every
+scout open the app on venue Wi-Fi before the first match.
 
 ### First deploy of the authorization changes
 

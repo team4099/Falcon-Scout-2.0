@@ -19,8 +19,12 @@ import { v } from "convex/values";
 import { action, internalQuery, mutation, query } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { getApprovedUserId, isCurrentUserAdminEligible, requireAdmin } from "./adminAuth";
+import { compactSchedule } from "./matchSchedule";
 
 const TBA_BASE = "https://www.thebluealliance.com/api/v3";
+
+// A matches response also refreshes the event's stored qual schedule.
+const EVENT_MATCHES_PATH = /^\/event\/(\d{4}[a-z0-9]{1,20})\/matches$/;
 
 // Exactly the endpoints src/lib/api.ts uses. Keep in sync when adding one.
 const ALLOWED_PATHS = [
@@ -102,7 +106,20 @@ export const fetchTba = action({
       // sign-in problem — don't let it masquerade as our own 401.
       if (res.status === 401 || res.status === 403) return { status: 503, data: null };
       if (!res.ok) return { status: res.status, data: null };
-      return { status: 200, data: await res.json() };
+      const data = await res.json();
+      const scheduled = EVENT_MATCHES_PATH.exec(path);
+      if (scheduled) {
+        // Best effort: storing the schedule must never change what the caller gets.
+        try {
+          await ctx.runMutation(internal.matchSchedule.upsertFromTba, {
+            eventKey: scheduled[1],
+            matches: compactSchedule(data),
+          });
+        } catch (err) {
+          console.warn("Could not store the match schedule", err);
+        }
+      }
+      return { status: 200, data };
     } catch {
       return { status: 502, data: null };
     }
