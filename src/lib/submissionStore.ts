@@ -28,6 +28,7 @@
  */
 
 import { readLocal, removeLocal, updateLocal } from "./localStore";
+import { isPhotoValue } from "./photos";
 
 export interface LocalSubmission {
   id: string;
@@ -101,7 +102,7 @@ export function shortId(id: string): string {
 export function stripPhotosForQR(data: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(data)) {
-    out[k] = typeof v === "string" && v.startsWith("data:image/")
+    out[k] = isPhotoValue(v)
       ? "[photo — not included in QR handoff]"
       : v;
   }

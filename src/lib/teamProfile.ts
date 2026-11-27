@@ -2,6 +2,7 @@
 // rankings for stat tiles, the one pit report shown per team, report ordering
 // and the notes/data split used by the Reports filter.
 import { matchSortValue } from "@/lib/utils";
+import { isPhotoValue } from "@/lib/photos";
 
 export interface RankedSub {
   _id: string;
@@ -78,7 +79,7 @@ export function fieldsForData<F extends FieldLike>(
     const type =
       typeof v === "boolean" ? "checkbox"
       : typeof v === "number" ? "number"
-      : typeof v === "string" && v.startsWith("data:image/") ? "photo"
+      : isPhotoValue(v) ? "photo"
       : typeof v === "string" && v.length > 25 ? "textarea"
       : "select"; // short strings are usually choice answers, not notes
     extra.push({ id, type, label: "Unlabeled answer", section: "Other" } as F);

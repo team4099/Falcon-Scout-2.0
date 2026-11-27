@@ -13,6 +13,7 @@ import {
   enqueueOfflineSubmission,
   getOfflineQueue,
   getTotalPendingOps,
+  updateOfflineSubmissionData,
 } from "./offlineQueue";
 import { __resetLocalStoreForTests } from "./localStore";
 
@@ -55,5 +56,28 @@ describe("pending count", () => {
       templateId: "t", eventKey: "e", matchNumber: 1, teamNumber: 4099, data: "{}",
     });
     expect(getTotalPendingOps()).toBe(1);
+  });
+});
+
+describe("updateOfflineSubmissionData", () => {
+  // Photos are uploaded before a queued submission is sent; the rewritten data
+  // is kept so a retry reuses the uploaded photos.
+  test("rewrites only the entry it is given", async () => {
+    const inline = '{"robotPhoto":"data:image/jpeg;base64,AAAA"}';
+    enqueueOfflineSubmission({
+      templateId: "t", eventKey: "e", matchNumber: 1, teamNumber: 4099, data: inline,
+    });
+    enqueueOfflineSubmission({
+      templateId: "t", eventKey: "e", matchNumber: 2, teamNumber: 4099, data: "{}",
+    });
+    const [first, second] = getOfflineQueue();
+
+    await expect(updateOfflineSubmissionData(first.id, '{"robotPhoto":"fsphoto:abc"}')).resolves.toBe(true);
+
+    const [updated, untouched] = getOfflineQueue();
+    expect(updated.data).toBe('{"robotPhoto":"fsphoto:abc"}');
+    expect(updated.offlineId).toBe(first.offlineId);
+    expect(updated.matchNumber).toBe(1);
+    expect(untouched).toEqual(second);
   });
 });

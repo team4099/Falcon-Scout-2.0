@@ -7,6 +7,9 @@ import { useAdminMutation } from "@/hooks/useAdminMutation";
 import { api } from "../../convex/_generated/api";
 import { Button } from "@/components/ui/button";
 import { ConfirmDeleteDialog } from "@/components/ConfirmDeleteDialog";
+import { PhotoThumb } from "@/components/PhotoThumb";
+import { isPhotoValue } from "@/lib/photos";
+import { fieldsForData } from "@/lib/teamProfile";
 import { ClipboardList, Hash, X, Star, CheckCircle2, Trash2, ShieldAlert, Lock } from "lucide-react";
 
 export interface Submission {
@@ -88,7 +91,9 @@ export function SubmissionDetailModal({
   const sections: Record<string, FormField[]> = {};
   const noSection: FormField[] = [];
   if (template) {
-    for (const field of template.fields) {
+    // Answers the template no longer lists (edited after submitting) still show.
+    const known = new Map((templates ?? []).flatMap((t) => t.fields.map((f) => [f.id, f] as const)));
+    for (const field of fieldsForData(template.fields, parsedData, known)) {
       if (field.section) {
         if (!sections[field.section]) sections[field.section] = [];
         sections[field.section].push(field);
@@ -103,14 +108,9 @@ export function SubmissionDetailModal({
     if (raw === undefined || raw === null || raw === "") {
       return <span style={{ color: "var(--muted-foreground)", fontStyle: "italic", fontSize: 12 }}>—</span>;
     }
-    if (field.type === "photo" && typeof raw === "string" && raw.startsWith("data:image/")) {
+    if (field.type === "photo" && isPhotoValue(raw)) {
       return (
-        <img
-          src={raw}
-          alt={field.label}
-          loading="lazy"
-          style={{ maxWidth: "100%", maxHeight: 320, borderRadius: 8, border: "1px solid oklch(1 0 0 / 10%)" }}
-        />
+        <PhotoThumb value={raw} alt={field.label} className="max-w-full max-h-80 rounded-lg border border-white/10" />
       );
     }
     if (field.type === "checkbox") {

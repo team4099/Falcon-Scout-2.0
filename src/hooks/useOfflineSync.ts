@@ -1,13 +1,14 @@
 // Hook that watches both offline queues and syncs to Convex when online.
 // Also tracks lastSyncedAt so the UI can show how fresh the data is.
 
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useCallback } from "react";
 import { useMutation } from "convex/react";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import {
   getOfflineQueue,
   dequeueOfflineSubmission,
+  updateOfflineSubmissionData,
   getKanbanQueue,
   dequeueKanbanOp,
   getPitDutyQueue,
@@ -17,6 +18,7 @@ import {
   getTotalPendingOps,
 } from "@/lib/offlineQueue";
 import { getLastSync } from "@/lib/convexCache";
+import { uploadInlinePhotos } from "@/lib/photos";
 
 const LAST_SYNCED_LS = "falconscout_last_synced";
 
@@ -34,13 +36,18 @@ function writeLastSynced(ts: number): void {
   localStorage.setItem(LAST_SYNCED_LS, String(ts));
 }
 
+// One drain at a time across every mounted instance (App and ScoutMatchPage
+// both use this hook). Per-instance locks let two drains upload the same
+// queued photo twice, orphaning one file.
+let draining = false;
+
 export function useOfflineSync() {
   const [totalPending, setTotalPending]   = useState<number>(getTotalPendingOps);
   const [lastSyncedAt, setLastSyncedAt]   = useState<number | null>(readLastSynced);
   const [isOnline, setIsOnline]           = useState<boolean>(navigator.onLine);
-  const syncingRef = useRef(false);
 
   const submitForm      = useMutation(api.forms.submitForm);
+  const generateUploadUrl = useMutation(api.forms.generatePhotoUploadUrl);
   const deleteMySubmission = useMutation(api.forms.deleteMySubmission);
   const moveCard    = useMutation(api.kanban.moveCard);
   const updateCard  = useMutation(api.kanban.updateCard);
@@ -53,20 +60,30 @@ export function useOfflineSync() {
   }, []);
 
   const syncPending = useCallback(async () => {
-    if (!navigator.onLine || syncingRef.current) return;
-    syncingRef.current = true;
+    if (!navigator.onLine || draining) return;
+    draining = true;
     let anySynced = false;
 
     // ── Drain form submissions ───────────────────────────────────────────
     for (const sub of getOfflineQueue()) {
       try {
+        // Photos upload before the submission that references them. The queue
+        // entry is rewritten first, so a retry after a failed submit reuses the
+        // uploaded photos instead of uploading them again and orphaning the first set.
+        let data: string;
+        try {
+          data = await uploadInlinePhotos(sub.data, generateUploadUrl);
+        } catch {
+          continue; // keep it queued, but don't let one photo hold up the rest
+        }
+        if (data !== sub.data) await updateOfflineSubmissionData(sub.id, data);
         await submitForm({
           templateId: sub.templateId as Id<"formTemplates">,
           eventKey:    sub.eventKey,
           matchNumber: sub.matchNumber,
           compLevel:   sub.compLevel,
           teamNumber:  sub.teamNumber,
-          data:        sub.data,
+          data,
           // sub.offlineId, NOT sub.id. They differ exactly when it matters: an
           // online submit that failed mid-flight is re-queued carrying the
           // offlineId the server may already have stored, under a fresh
@@ -163,8 +180,8 @@ export function useOfflineSync() {
       setLastSyncedAt(now);
     }
     refreshCounts();
-    syncingRef.current = false;
-  }, [submitForm, deleteMySubmission, moveCard, updateCard, removeCard, reportPitDuty, unreportPitDuty, refreshCounts]);
+    draining = false;
+  }, [submitForm, generateUploadUrl, deleteMySubmission, moveCard, updateCard, removeCard, reportPitDuty, unreportPitDuty, refreshCounts]);
 
   // Called by convexCache when live data arrives
   const markSynced = useCallback(() => {

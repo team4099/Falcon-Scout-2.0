@@ -28,7 +28,7 @@ import { saveMySubmission } from "@/lib/submissionStore";
 import { useOfflineSync } from "@/hooks/useOfflineSync";
 import { useEventPack } from "@/hooks/useEventPack";
 import { fetchTBAEventTeams, fetchTBAEventAlliances, type TBATeam, type TBAAlliance } from "@/lib/api";
-import { compressImageFile } from "@/lib/imageCompress";
+import { compressImageFile, uploadInlinePhotos } from "@/lib/photos";
 import { confirmSaves, unsentSubmitNotice, type SubmitNotice } from "@/lib/saveOutcome";
 
 /** Shows a notice from unsentSubmitNotice. The icon is for the offline success only. */
@@ -487,6 +487,7 @@ export default function ScoutMatchPage() {
   );
 
   const submitForm = useMutation(api.forms.submitForm);
+  const generateUploadUrl = useMutation(api.forms.generatePhotoUploadUrl);
   const syncRoster = useMutation(api.forms.syncEventTeamRoster);
 
   const { queueLength, refreshCounts } = useOfflineSync();
@@ -768,19 +769,23 @@ export default function ScoutMatchPage() {
     const localCopySaved = saveMySubmission(localSub);
 
     setSubmitting(true);
+    // Photos upload before the submit. If anything fails, the queue keeps the
+    // data as far as it got, so a photo already uploaded isn't uploaded again.
+    let data = payload.data;
     try {
       if (!navigator.onLine) {
         const queue = enqueueOfflineSubmission({ ...payload, offlineId });
         refreshCounts();
         showSubmitNotice(unsentSubmitNotice("offline", await confirmSaves(localCopySaved, queue.saved)));
       } else {
+        data = await uploadInlinePhotos(payload.data, generateUploadUrl);
         await submitForm({
           templateId: template._id as Id<"formTemplates">,
           eventKey: currentEvent.eventKey,
           matchNumber: subMatch,
           compLevel: subLevel,
           teamNumber: primaryTeamNumber,
-          data: payload.data,
+          data,
           offlineId,
         });
         // Tell the scout what they earned — the payout is the point of the
@@ -797,7 +802,7 @@ export default function ScoutMatchPage() {
       setMatchNumber((m) => m + 1);
       setMatchPrefix("qm");
     } catch {
-      const queue = enqueueOfflineSubmission({ ...payload, offlineId });
+      const queue = enqueueOfflineSubmission({ ...payload, data, offlineId });
       refreshCounts();
       showSubmitNotice(unsentSubmitNotice("submit-failed", await confirmSaves(localCopySaved, queue.saved)));
     } finally {

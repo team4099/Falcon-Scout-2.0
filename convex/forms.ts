@@ -628,6 +628,94 @@ export const deleteTemplate = mutation({
 // Form Submissions
 // ──────────────────────────────────────────────
 
+// Photo fields hold "fsphoto:<storageId>" (File Storage). Clients from before
+// the move still send inline "data:image/..." strings, which are stored as-is.
+export const PHOTO_REF_PREFIX = "fsphoto:";
+const MAX_PHOTO_BYTES = 1_000_000;
+// Raster only: an SVG served from a storage URL can carry script.
+const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+/** A submission's data JSON as an object. Anything else, or invalid JSON, is {}. */
+function parseData(data: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(data);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Top-level photo fields of parsed submission data, as [field key, storage id]. */
+function photoRefs(ctx: MutationCtx, fields: Record<string, unknown>): [string, Id<"_storage">][] {
+  const refs: [string, Id<"_storage">][] = [];
+  for (const [key, value] of Object.entries(fields)) {
+    if (typeof value !== "string" || !value.startsWith(PHOTO_REF_PREFIX)) continue;
+    const id = ctx.db.system.normalizeId("_storage", value.slice(PHOTO_REF_PREFIX.length));
+    if (id) refs.push([key, id]);
+  }
+  return refs;
+}
+
+/** Storage ids a submission's data references, deduplicated. */
+function photoStorageIds(ctx: MutationCtx, data: string): Id<"_storage">[] {
+  return [...new Set(photoRefs(ctx, parseData(data)).map(([, id]) => id))];
+}
+
+/** Delete a stored photo. One that is already gone is fine. */
+async function deleteFile(ctx: MutationCtx, id: Id<"_storage">): Promise<void> {
+  try {
+    await ctx.storage.delete(id);
+  } catch {
+    // Already deleted.
+  }
+}
+
+/** Delete the photos of a submission row that is being deleted. */
+async function deletePhotos(ctx: MutationCtx, data: string): Promise<void> {
+  for (const id of photoStorageIds(ctx, data)) await deleteFile(ctx, id);
+}
+
+/**
+ * A photo the report can't use (missing, not a jpeg/png/webp, or over the size
+ * cap) is blanked and its file deleted. The report itself is still saved.
+ */
+async function blankBadPhotos(ctx: MutationCtx, data: string): Promise<string> {
+  const fields = parseData(data);
+  const refs = photoRefs(ctx, fields);
+  if (refs.length === 0) return data;
+  let changed = false;
+  for (const [key, id] of refs) {
+    const file = await ctx.db.system.get(id);
+    if (file && PHOTO_TYPES.has(file.contentType ?? "") && file.size <= MAX_PHOTO_BYTES) continue;
+    if (file) await deleteFile(ctx, id);
+    fields[key] = "";
+    changed = true;
+  }
+  return changed ? JSON.stringify(fields) : data;
+}
+
+/** Upload URL for a new photo. The scout then saves it as "fsphoto:<storageId>". */
+export const generatePhotoUploadUrl = mutation({
+  args: {},
+  handler: async (ctx) => {
+    await requireUser(ctx);
+    return await ctx.storage.generateUploadUrl();
+  },
+});
+
+// Null, not a throw, when signed out (see isSignedIn). Storage ids only reach a
+// client inside submission data it could already read.
+export const photoUrl = query({
+  // A plain string, not v.id: a malformed ref (a text answer that happens to
+  // start with the prefix) must render "not available", not throw mid-render.
+  args: { storageId: v.string() },
+  handler: async (ctx, { storageId }) => {
+    const id = ctx.db.system.normalizeId("_storage", storageId);
+    if (!id || !(await isSignedIn(ctx))) return null;
+    return await ctx.storage.getUrl(id);
+  },
+});
+
 export const submitForm = mutation({
   args: {
     templateId: v.id("formTemplates"),
@@ -668,13 +756,14 @@ export const submitForm = mutation({
       }
     }
 
+    const data = await blankBadPhotos(ctx, args.data);
     const submissionId = await ctx.db.insert("formSubmissions", {
       templateId: args.templateId,
       eventKey: args.eventKey,
       matchNumber: args.matchNumber,
       compLevel: args.compLevel,
       teamNumber: args.teamNumber,
-      data: args.data,
+      data,
       scoutId: userId ?? undefined,
       syncedAt: Date.now(),
       offlineId: args.offlineId,
@@ -917,6 +1006,7 @@ export const deleteSubmission = mutation({
       });
     }
     await ctx.db.delete(id);
+    await deletePhotos(ctx, sub.data);
   },
 });
 
@@ -939,6 +1029,7 @@ export const deleteMySubmission = mutation({
     if (!sub || sub.scoutId !== userId) return false;
     await reverseReward(ctx, sub);
     await ctx.db.delete(sub._id);
+    await deletePhotos(ctx, sub.data);
     return true;
   },
 });
@@ -962,7 +1053,10 @@ export const deleteSubmissions = mutation({
       .withIndex("by_event_team", (q) => q.eq("eventKey", eventKey))
       .collect();
     const toDelete = scoutId ? rows.filter((r) => r.scoutId === scoutId) : rows;
-    await Promise.all(toDelete.map((r) => ctx.db.delete(r._id)));
+    await Promise.all(toDelete.map(async (r) => {
+      await ctx.db.delete(r._id);
+      await deletePhotos(ctx, r.data);
+    }));
     return toDelete.length;
   },
 });

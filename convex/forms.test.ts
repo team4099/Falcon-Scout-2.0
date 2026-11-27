@@ -9,6 +9,7 @@
 import { convexTest } from "convex-test";
 import { describe, expect, test } from "vitest";
 import { api } from "./_generated/api";
+import type { Id } from "./_generated/dataModel";
 import schema from "./schema";
 
 const modules = import.meta.glob("./**/*.ts");
@@ -370,5 +371,168 @@ describe("syncEventTeamRoster", () => {
     const after = await row();
     expect(after!.updatedAt).toBeGreaterThan(1);
     expect(after!.teamNumbers).toEqual([118, 254, 971, 4099]);
+  });
+});
+
+describe("photo storage", () => {
+  const EVENT = "2026vaale";
+
+  async function setup() {
+    const t = convexTest(schema, modules);
+    const scoutId = await t.run((ctx) => ctx.db.insert("users", { name: "S", email: "s@team4099.com" }));
+    const templateId = await t.run((ctx) =>
+      ctx.db.insert("formTemplates", { name: "T", fields: [], isActive: true }),
+    );
+    const scout = t.withIdentity({ subject: scoutId, issuer: "test" });
+
+    // convex-test's storage.store keeps no content type. Convex records the
+    // upload's Content-Type on the file, so the fake's file row gets it here.
+    const store = (bytes: number, type = "image/jpeg") =>
+      t.run(async (ctx) => {
+        const id = await ctx.storage.store(new Blob([new Uint8Array(bytes)], { type }));
+        const db = ctx.db as unknown as {
+          patch(table: "_storage", id: Id<"_storage">, value: { contentType: string }): Promise<void>;
+        };
+        await db.patch("_storage", id, { contentType: type });
+        return id;
+      });
+    const submit = (data: string, offlineId?: string) =>
+      scout.mutation(api.forms.submitForm, {
+        templateId, eventKey: EVENT, matchNumber: 1, teamNumber: 4099, data,
+        ...(offlineId ? { offlineId } : {}),
+      });
+    const onlyRow = () => t.run(async (ctx) => (await ctx.db.query("formSubmissions").collect())[0] ?? null);
+    const fileExists = (id: Id<"_storage">) =>
+      t.run(async (ctx) => (await ctx.storage.get(id)) !== null);
+    return { t, scout, store, submit, onlyRow, fileExists };
+  }
+
+  test("generatePhotoUploadUrl needs a signed-in scout", async () => {
+    const { t, scout } = await setup();
+    await expect(t.mutation(api.forms.generatePhotoUploadUrl, {})).rejects.toThrow(/signed in/i);
+    expect(await scout.mutation(api.forms.generatePhotoUploadUrl, {})).toMatch(/^https:\/\//);
+  });
+
+  test("a photo ref to an uploaded image is kept", async () => {
+    const { store, submit, onlyRow } = await setup();
+    const photo = await store(3);
+    const data = JSON.stringify({ photo: `fsphoto:${photo}`, notes: "ok" });
+    await submit(data);
+    expect((await onlyRow())!.data).toBe(data);
+  });
+
+  test("a photo that is not an image, or is too large, is blanked and its file deleted", async () => {
+    const { store, submit, onlyRow, fileExists } = await setup();
+    const notImage = await store(3, "text/plain");
+    const tooBig = await store(1_000_001);
+    await submit(JSON.stringify({ a: `fsphoto:${notImage}`, b: `fsphoto:${tooBig}`, notes: "kept" }));
+    expect(JSON.parse((await onlyRow())!.data)).toEqual({ a: "", b: "", notes: "kept" });
+    expect(await fileExists(notImage)).toBe(false);
+    expect(await fileExists(tooBig)).toBe(false);
+  });
+
+  test("a photo whose file is already gone is blanked and the report still saves", async () => {
+    const { t, store, submit, onlyRow } = await setup();
+    const gone = await store(3);
+    await t.run((ctx) => ctx.storage.delete(gone));
+    await submit(JSON.stringify({ photo: `fsphoto:${gone}` }));
+    expect(JSON.parse((await onlyRow())!.data)).toEqual({ photo: "" });
+  });
+
+  test("deleting your own submission deletes its photo", async () => {
+    const { scout, store, submit, fileExists } = await setup();
+    const photo = await store(3);
+    await submit(JSON.stringify({ photo: `fsphoto:${photo}` }), "offline-1");
+    expect(await scout.mutation(api.forms.deleteMySubmission, { offlineId: "offline-1" })).toBe(true);
+    expect(await fileExists(photo)).toBe(false);
+  });
+
+  test("an admin deleting a submission deletes its photo", async () => {
+    const { t, store, submit, onlyRow, fileExists } = await setup();
+    const photo = await store(3);
+    await submit(JSON.stringify({ photo: `fsphoto:${photo}` }));
+    await t.withIdentity(admin).mutation(api.forms.deleteSubmission, { id: (await onlyRow())!._id });
+    expect(await fileExists(photo)).toBe(false);
+  });
+
+  test("bulk-deleting submissions deletes their photos", async () => {
+    const { t, store, submit, fileExists } = await setup();
+    const a = await store(3);
+    const b = await store(3);
+    await submit(JSON.stringify({ photo: `fsphoto:${a}` }));
+    await submit(JSON.stringify({ photo: `fsphoto:${b}` }));
+    expect(await t.withIdentity(admin).mutation(api.forms.deleteSubmissions, { eventKey: EVENT })).toBe(2);
+    expect(await fileExists(a)).toBe(false);
+    expect(await fileExists(b)).toBe(false);
+  });
+
+  test("an inline data: photo is stored exactly as sent", async () => {
+    const { submit, onlyRow } = await setup();
+    const data = JSON.stringify({ photo: "data:image/jpeg;base64,/9j/4AAQSkZJRg==" });
+    await submit(data);
+    expect((await onlyRow())!.data).toBe(data);
+  });
+
+  test("a text answer that looks like a photo ref is left alone", async () => {
+    const { submit, onlyRow } = await setup();
+    const data = JSON.stringify({ note: "fsphoto:not-an-id", empty: "fsphoto:" });
+    await submit(data);
+    expect((await onlyRow())!.data).toBe(data);
+  });
+
+  test("data that is not JSON is stored as sent", async () => {
+    const { submit, onlyRow } = await setup();
+    await submit("not json");
+    expect((await onlyRow())!.data).toBe("not json");
+  });
+
+  test("only jpeg, png and webp photos are kept; svg is blanked", async () => {
+    const { store, submit, onlyRow, fileExists } = await setup();
+    const svg = await store(3, "image/svg+xml");
+    const png = await store(3, "image/png");
+    const webp = await store(3, "image/webp");
+    await submit(JSON.stringify({ svg: `fsphoto:${svg}`, png: `fsphoto:${png}`, webp: `fsphoto:${webp}` }));
+    expect(JSON.parse((await onlyRow())!.data)).toEqual({
+      svg: "", png: `fsphoto:${png}`, webp: `fsphoto:${webp}`,
+    });
+    expect(await fileExists(svg)).toBe(false);
+  });
+
+  test("a replayed submission with the same offlineId leaves storage alone", async () => {
+    const { store, submit, onlyRow, fileExists } = await setup();
+    const good = await store(3);
+    const bad = await store(3, "text/plain");
+    const first = await submit(JSON.stringify({ photo: `fsphoto:${good}` }), "replay-1");
+    const replay = await submit(JSON.stringify({ photo: `fsphoto:${bad}` }), "replay-1");
+    expect(replay).toBe(first);
+    expect(await fileExists(bad)).toBe(true);
+    expect(JSON.parse((await onlyRow())!.data)).toEqual({ photo: `fsphoto:${good}` });
+  });
+
+  test("a row whose photo file is already gone still deletes", async () => {
+    const { t, scout, store, submit, onlyRow } = await setup();
+    const mine = await store(3);
+    await submit(JSON.stringify({ photo: `fsphoto:${mine}` }), "offline-2");
+    await t.run((ctx) => ctx.storage.delete(mine));
+    expect(await scout.mutation(api.forms.deleteMySubmission, { offlineId: "offline-2" })).toBe(true);
+    expect(await onlyRow()).toBeNull();
+
+    const theirs = await store(3);
+    await submit(JSON.stringify({ photo: `fsphoto:${theirs}` }));
+    await t.run((ctx) => ctx.storage.delete(theirs));
+    await t.withIdentity(admin).mutation(api.forms.deleteSubmission, { id: (await onlyRow())!._id });
+    expect(await onlyRow()).toBeNull();
+  });
+
+  test("photoUrl gives a signed-in scout a URL, and null for a missing file or a signed-out caller", async () => {
+    const { t, scout, store } = await setup();
+    const photo = await store(3);
+    const gone = await store(3);
+    await t.run((ctx) => ctx.storage.delete(gone));
+    expect(await scout.query(api.forms.photoUrl, { storageId: photo })).toMatch(/^https:\/\//);
+    expect(await scout.query(api.forms.photoUrl, { storageId: gone })).toBeNull();
+    expect(await t.query(api.forms.photoUrl, { storageId: photo })).toBeNull();
+    // A malformed ref answers null instead of throwing during render.
+    expect(await scout.query(api.forms.photoUrl, { storageId: "not-an-id" })).toBeNull();
   });
 });

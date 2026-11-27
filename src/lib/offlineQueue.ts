@@ -47,6 +47,12 @@ export function dequeueOfflineSubmission(id: string): void {
   void updateLocal<OfflineSubmission[]>(QUEUE_KEY, [], (queue) => queue.filter((s) => s.id !== id));
 }
 
+/** Replace one queued submission's `data` (used once its photos are uploaded). Resolves false if the device could not save it. */
+export function updateOfflineSubmissionData(id: string, data: string): Promise<boolean> {
+  return updateLocal<OfflineSubmission[]>(QUEUE_KEY, [], (queue) =>
+    queue.map((s) => (s.id === id ? { ...s, data } : s)));
+}
+
 export function clearOfflineQueue(): void {
   void removeLocal(QUEUE_KEY);
 }

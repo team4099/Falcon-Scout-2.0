@@ -133,6 +133,18 @@ describe("photo fields", () => {
     expect(stripped.robotPhoto).toBe("[photo — not included in QR handoff]");
   });
 
+  test("stripPhotosForQR also replaces a File Storage reference", () => {
+    const stripped = stripPhotosForQR({ note: "hello", robotPhoto: "fsphoto:kg21x6xvfbce31c077qm5t01kx8k1fsj" });
+    expect(stripped.note).toBe("hello");
+    expect(stripped.robotPhoto).toBe("[photo — not included in QR handoff]");
+  });
+
+  test("toQRChunks never embeds a stored photo reference", () => {
+    const sub = submission(3);
+    sub.data.robotPhoto = "fsphoto:kg21x6xvfbce31c077qm5t01kx8k1fsj";
+    for (const c of toQRChunks(sub)) expect(c.payload).not.toContain("fsphoto:");
+  });
+
   test("toQRChunks never embeds a photo's base64 data", () => {
     const sub = submission(3);
     sub.data.robotPhoto = fakePhoto;

@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo } from "react";
 import { matchLabel } from "@/lib/utils";
 import { aggregateField } from "@/lib/rankingColumns";
+import { isPhotoValue } from "@/lib/photos";
 import {
   rankIn,
   isLowerBetter,
@@ -16,9 +17,11 @@ import {
 import type { FieldType } from "@/types";
 import { useUIStore } from "@/store/uiStore";
 import { useAdminMutation } from "@/hooks/useAdminMutation";
+import { usePhotoSrc } from "@/hooks/usePhotoSrc";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { ConfirmDeleteDialog } from "@/components/ConfirmDeleteDialog";
+import { PhotoThumb } from "@/components/PhotoThumb";
 import { toast } from "sonner";
 import {
   fetchTBATeamInfo,
@@ -295,15 +298,16 @@ const fmt = (n: number) => String(Math.round(n * 10) / 10);
 
 // ── Field answers (reports + pit) ─────────────────────────────────────────────
 
-const isPhoto = (v: unknown): v is string => typeof v === "string" && v.startsWith("data:image/");
-
 function AnswerValue({ field, raw, onPhoto }: { field: FormField; raw: unknown; onPhoto: (src: string) => void }) {
-  if (field.type === "photo" || isPhoto(raw)) {
-    if (!isPhoto(raw)) return <span className="text-xs text-muted-foreground italic">Photo not available</span>;
+  if (field.type === "photo" || isPhotoValue(raw)) {
     return (
-      <button type="button" onClick={() => onPhoto(raw)} className="block">
-        <img src={raw} alt={field.label} loading="lazy" className="max-h-48 rounded-lg border border-border object-contain" />
-      </button>
+      <PhotoThumb
+        value={raw}
+        alt={field.label}
+        onOpen={onPhoto}
+        wrapperClassName="block"
+        className="max-h-48 rounded-lg border border-border object-contain"
+      />
     );
   }
   if (field.type === "checkbox") {
@@ -598,11 +602,12 @@ export default function TeamDetailPanel({
   const pitAllFields = fieldsForData(pitFormFields, pitData, knownFields);
   // Prefer a photo-type field; fall back to any image answer on the report.
   const robotPhoto =
-    pitAllFields.filter((f) => f.type === "photo").map((f) => pitData[f.id]).find(isPhoto) ??
-    Object.values(pitData).find(isPhoto) ??
+    pitAllFields.filter((f) => f.type === "photo").map((f) => pitData[f.id]).find(isPhotoValue) ??
+    Object.values(pitData).find(isPhotoValue) ??
     null;
+  const robotSrc = usePhotoSrc(robotPhoto);
   const pitAnswerFields = pitAllFields.filter(
-    (f) => f.type !== "photo" && f.type !== "teamNumber" && !isPhoto(pitData[f.id]),
+    (f) => f.type !== "photo" && f.type !== "teamNumber" && !isPhotoValue(pitData[f.id]),
   );
   const pitHasAnswers = pitAnswerFields.some((f) => !isEmptyValue(pitData[f.id]));
 
@@ -645,14 +650,14 @@ export default function TeamDetailPanel({
       <div className="w-full max-w-2xl bg-background border-l border-border flex flex-col h-full overflow-hidden shadow-2xl animate-in slide-in-from-right duration-300">
         {/* Header */}
         <div className="flex items-center gap-4 px-5 py-4 border-b border-border shrink-0">
-          {robotPhoto ? (
+          {robotSrc ? (
             <button
               type="button"
-              onClick={() => setPhoto(robotPhoto)}
+              onClick={() => setPhoto(robotSrc)}
               className="shrink-0 rounded-lg overflow-hidden border border-border bg-muted hover:ring-2 hover:ring-primary/50 transition"
               title="View robot photo"
             >
-              <img src={robotPhoto} alt={`Team ${teamNumber} robot`} className="h-20 w-20 object-cover" />
+              <img src={robotSrc} alt={`Team ${teamNumber} robot`} className="h-20 w-20 object-cover" />
             </button>
           ) : (
             <TeamAvatar teamNumber={teamNumber} size={48} />
