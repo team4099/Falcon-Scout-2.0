@@ -636,3 +636,45 @@ describe("coin transaction ledger", () => {
     expect(rows[0]).toMatchObject({ type: "beg", amount: BEG_AMOUNT });
   });
 });
+
+describe("a market being created or unlocked starts the event's sync chain", () => {
+  // Fake timers keep the scheduled tick from running during the test.
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const pendingTicks = (t: ReturnType<typeof convexTest>) =>
+    t.run(async (ctx) => (await ctx.db.system.query("_scheduled_functions").collect())
+      .filter((j) => j.name.endsWith("tick") && j.state.kind === "pending"));
+  // Stop the chain the way it really stops: the pending tick runs, then finds nothing to do.
+  const stopChain = async (t: ReturnType<typeof convexTest>) => {
+    for (const j of await pendingTicks(t)) await t.run((ctx) => ctx.scheduler.cancel(j._id));
+    await t.mutation(internal.bettingSync.scheduleTick, { eventKey: EVENT, runAt: null });
+  };
+
+  test("creating markets schedules a tick now; a re-run that creates nothing does not", async () => {
+    const t = convexTest(schema, modules);
+    const { as } = await setup(t);
+    const matches = [{ matchNumber: 50, matchLabel: "Q50", winRed: 60, winBlue: 40 }];
+
+    expect((await as.mutation(api.betting.batchCreateMatchWinnerMarkets, { eventKey: EVENT, matches })).created).toBe(1);
+    const pending = await pendingTicks(t);
+    expect(pending).toHaveLength(1);
+    expect(pending[0].scheduledTime).toBeLessThanOrEqual(Date.now());
+
+    await stopChain(t);
+    expect(await as.mutation(api.betting.batchCreateMatchWinnerMarkets, { eventKey: EVENT, matches }))
+      .toEqual({ created: 0, refreshed: 0 });
+    expect(await pendingTicks(t)).toHaveLength(0);
+  });
+
+  test("unlocking a locked market restarts a stopped chain", async () => {
+    const t = convexTest(schema, modules);
+    const { as, marketId } = await setup(t);
+    await as.mutation(api.betting.lockMarket, { marketId });
+    await stopChain(t);
+    expect(await pendingTicks(t)).toHaveLength(0);
+
+    await as.mutation(api.betting.unlockMarket, { marketId });
+    expect(await pendingTicks(t)).toHaveLength(1);
+  });
+});

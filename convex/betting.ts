@@ -3,6 +3,7 @@ import { internalMutation, mutation, query } from "./_generated/server";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import { canViewEvent, eventViewerId, getApprovedUserId, requireAdmin } from "./adminAuth";
+import { kickBettingSync } from "./bettingSync";
 
 const STARTING_BALANCE = 1000;
 
@@ -521,6 +522,8 @@ export const batchCreateMatchWinnerMarkets = mutation({
       });
       created++;
     }
+    // New markets need a lock time and a results check: start the event's sync chain.
+    if (created > 0) await kickBettingSync(ctx, eventKey);
     return { created, refreshed };
   },
 });
@@ -542,8 +545,11 @@ export const unlockMarket = mutation({
     await requireAdmin(ctx, adminKey);
     // Reopening a resolved or cancelled market would let it be settled (or
     // refunded) a second time, paying every bet on it twice.
-    if ((await ctx.db.get(marketId))?.status !== "locked") throw new Error("Only a locked market can be unlocked");
+    const market = await ctx.db.get(marketId);
+    if (market?.status !== "locked") throw new Error("Only a locked market can be unlocked");
     await ctx.db.patch(marketId, { status: "open" });
+    // The sync relocks it at once if its match has started; tick now rather than wait for the chain.
+    await kickBettingSync(ctx, market.eventKey);
   },
 });
 

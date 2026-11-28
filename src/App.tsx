@@ -1,7 +1,7 @@
 import { Routes, Route, NavLink, Navigate, useNavigate, useLocation, Link } from "react-router";
 import { useTheme } from "next-themes";
 import { useQuery, useMutation } from "convex/react";
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useState, type ComponentType, type LazyExoticComponent } from "react";
 import { useCached } from "@/hooks/useCached";
 import { useAdminEvent, useCurrentEvent } from "@/hooks/useCurrentEvent";
 import { useAuthActions, useConvexAuth } from "@convex-dev/auth/react";
@@ -46,22 +46,54 @@ import { clearSubmissionCache } from "@/lib/submissionSync";
 import { useBackendReachable } from "@/hooks/useBackendReachable";
 import { useUIStore } from "@/store/uiStore";
 
-import DashboardPage from "@/pages/DashboardPage";
-import ScoutMatchPage from "@/pages/ScoutMatchPage";
-import KanbanPage from "@/pages/KanbanPage";
-import MatchesPage from "@/pages/MatchesPage";
-import DataViewerPage from "@/pages/DataViewerPage";
-import FormBuilderPage from "@/pages/FormBuilderPage";
-import SettingsPage from "@/pages/SettingsPage";
-import QRCodesPage from "@/pages/QRCodesPage";
-import LoginPage from "@/pages/LoginPage";
-import ManageScoutsPage from "@/pages/ManageScoutsPage";
-import SubmissionsPage from "@/pages/SubmissionsPage";
-import SchedulingPage from "@/pages/SchedulingPage";
-import MySchedulePage from "@/pages/MySchedulePage";
-import BettingPage from "@/pages/BettingPage";
-import GuestAccessPage from "@/pages/GuestAccessPage";
 import { resolveAuthGate, type AccessStatus } from "@/lib/authGate";
+
+// ─── Route pages (code-split) ────────────────────────────────────────────────
+// Each page is its own chunk: the shell (nav, auth gate, offline sync) loads
+// first and a page's code downloads when its route opens. Every page keeps a
+// preload() for the idle prefetch in AuthenticatedApp. A chunk that can't load
+// after a deploy rejects during render and reaches RouteErrorBoundary, which
+// recovers on its own (see src/lib/staleClient.ts).
+type PagePreload = { preload: () => Promise<unknown> };
+
+/** lazy(), plus a preload() that starts the same import without rendering. */
+function lazyPage<P extends object>(
+  load: () => Promise<{ default: ComponentType<P> }>,
+): LazyExoticComponent<ComponentType<P>> & PagePreload {
+  return Object.assign(lazy(load), { preload: load });
+}
+
+const DashboardPage    = lazyPage(() => import("@/pages/DashboardPage"));
+const ScoutMatchPage   = lazyPage(() => import("@/pages/ScoutMatchPage"));
+const KanbanPage       = lazyPage(() => import("@/pages/KanbanPage"));
+const MatchesPage      = lazyPage(() => import("@/pages/MatchesPage"));
+const DataViewerPage   = lazyPage(() => import("@/pages/DataViewerPage"));
+const FormBuilderPage  = lazyPage(() => import("@/pages/FormBuilderPage"));
+const SettingsPage     = lazyPage(() => import("@/pages/SettingsPage"));
+const QRCodesPage      = lazyPage(() => import("@/pages/QRCodesPage"));
+const LoginPage        = lazyPage(() => import("@/pages/LoginPage"));
+const ManageScoutsPage = lazyPage(() => import("@/pages/ManageScoutsPage"));
+const SubmissionsPage  = lazyPage(() => import("@/pages/SubmissionsPage"));
+const SchedulingPage   = lazyPage(() => import("@/pages/SchedulingPage"));
+const MySchedulePage   = lazyPage(() => import("@/pages/MySchedulePage"));
+const BettingPage      = lazyPage(() => import("@/pages/BettingPage"));
+const GuestAccessPage  = lazyPage(() => import("@/pages/GuestAccessPage"));
+
+/** Every route page, for the idle prefetch. */
+const ALL_PAGES: readonly PagePreload[] = [
+  DashboardPage, ScoutMatchPage, KanbanPage, MatchesPage, DataViewerPage,
+  FormBuilderPage, SettingsPage, QRCodesPage, LoginPage, ManageScoutsPage,
+  SubmissionsPage, SchedulingPage, MySchedulePage, BettingPage, GuestAccessPage,
+];
+
+/** Shown while a page chunk loads. Same spinner as the App() "loading" gate. */
+function PageSpinner({ fullScreen = false }: { fullScreen?: boolean }) {
+  return (
+    <div className={fullScreen ? "min-h-screen bg-background flex items-center justify-center" : "flex justify-center py-16"}>
+      <div className="h-8 w-8 animate-spin rounded-full border-4 border-primary border-t-transparent" />
+    </div>
+  );
+}
 
 // The one nav order, shared by the desktop sidebar and the mobile bar (first
 // MOBILE_PRIMARY_COUNT items are tabs, the rest go under "More"). `short` is
@@ -292,6 +324,31 @@ function AuthenticatedApp() {
   // left in this browser.
   useEffect(() => { purgeLegacyTbaKey(); }, []);
 
+  // Route chunks are precached by the service worker in production, so offline
+  // use does not depend on this. It still helps: the first visit to each page
+  // skips the spinner, the dev runtime cache fills for offline testing, and
+  // every chunk is fetched now, before a later deploy can replace it under a
+  // device that stays open. Sequential and idle-time, so it never competes with
+  // the page in use. Failures are ignored; navigation still loads on demand.
+  useEffect(() => {
+    let cancelled = false;
+    async function preloadAll() {
+      for (const page of ALL_PAGES) {
+        if (cancelled) return;
+        await page.preload().catch(() => {});
+      }
+    }
+    const hasIdle = typeof window.requestIdleCallback === "function";
+    const handle = hasIdle
+      ? window.requestIdleCallback(() => void preloadAll(), { timeout: 5_000 })
+      : window.setTimeout(() => void preloadAll(), 2_000);
+    return () => {
+      cancelled = true;
+      if (hasIdle) window.cancelIdleCallback(handle);
+      else window.clearTimeout(handle);
+    };
+  }, []);
+
   /** "just now" / "2 min ago" / "1 hr ago" */
   function formatAge(ts: number | null): string {
     if (ts === null) return "never";
@@ -491,8 +548,9 @@ function AuthenticatedApp() {
           </div>
         )}
 
-        {/* Page content */}
+        {/* Page content. Suspense sits inside the layout, so the nav stays up while a page loads. */}
         <div className={`p-4 md:p-6 pb-24 md:pb-6 ${layout.page}`}>
+          <Suspense fallback={<PageSpinner />}>
           {locked ? <SettingsPage /> : (
           <Routes>
             <Route path="/"           element={<DashboardPage />} />
@@ -515,6 +573,7 @@ function AuthenticatedApp() {
             <Route path="*"           element={<NotFound />} />
           </Routes>
           )}
+          </Suspense>
         </div>
       </main>
 
@@ -675,9 +734,11 @@ export default function App() {
     case "login":
       return (
         <div className="min-h-screen bg-background">
-          <Routes>
-            <Route path="*" element={<LoginPage />} />
-          </Routes>
+          <Suspense fallback={<PageSpinner fullScreen />}>
+            <Routes>
+              <Route path="*" element={<LoginPage />} />
+            </Routes>
+          </Suspense>
         </div>
       );
 
@@ -686,10 +747,12 @@ export default function App() {
       // refuses all team data to them regardless (requireUser) — this just
       // shows the apply/waiting screen instead of an app full of errors.
       return (
-        <GuestAccessPage
-          status={access!.status as "none" | "pending" | "denied"}
-          email={(viewer as { email?: string } | null)?.email}
-        />
+        <Suspense fallback={<PageSpinner fullScreen />}>
+          <GuestAccessPage
+            status={access!.status as "none" | "pending" | "denied"}
+            email={(viewer as { email?: string } | null)?.email}
+          />
+        </Suspense>
       );
 
     case "app":

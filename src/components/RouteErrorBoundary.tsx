@@ -1,21 +1,25 @@
 import { useEffect, useState } from "react";
 import { useRouteError } from "react-router";
-import { isStaleClientError } from "@/lib/staleClient";
+import { isChunkLoadError, isStaleClientError } from "@/lib/staleClient";
 
 /**
  * Catches route-level crashes so the app degrades to something a scout can act
  * on instead of react-router's raw stack trace.
  *
- * The case this exists for: a device running a cached build that is older than
- * the deployed backend. Convex deploys before Vercel does, and a PWA keeps
- * serving its precached bundle until a new service worker installs — so there
- * is always a window where the client calls a function the server no longer
- * has. Convex answers "Could not find public function", the query throws during
- * render, and the entire route white-screens. Mid-competition on a scout's
- * phone that is the whole app gone, over a stale cache.
+ * Two cases recover on their own, once per tab:
  *
- * That case is recoverable and unambiguous, so it self-heals: drop the service
- * worker and its caches, then reload onto the current build.
+ * - Stale client. A cached build older than the deployed backend: Convex deploys
+ *   before Vercel does, and a PWA keeps serving its precached bundle until a new
+ *   service worker installs, so the client can call a function the server no
+ *   longer has. That needs the service worker and its caches dropped, then a
+ *   reload onto the current build.
+ *
+ * - Failed route chunk. A lazy page's file is gone after a deploy, or could not
+ *   be fetched. A plain reload is enough: the service worker serves the precached
+ *   index and chunks offline, and if it updated mid-session the reload picks up
+ *   the new index. The caches are kept, because offline they are the app.
+ *
+ * Anything else shows the error screen with no automatic action.
  */
 
 /**
@@ -55,13 +59,27 @@ async function reloadOntoLatestBuild(): Promise<void> {
 // forever. The second time through, the scout gets the button instead.
 const AUTO_RECOVER_KEY = "falconscout_auto_recovered";
 
+type ErrorKind = "stale" | "chunk" | "other";
+
+function classify(error: unknown): ErrorKind {
+  if (isStaleClientError(error)) return "stale";
+  if (isChunkLoadError(error)) return "chunk";
+  return "other";
+}
+
+const TITLE: Record<ErrorKind, string> = {
+  stale: "FalconScout needs to update",
+  chunk: "FalconScout needs to reload",
+  other: "Something went wrong",
+};
+
 export default function RouteErrorBoundary() {
   const error = useRouteError();
-  const stale = isStaleClientError(error);
+  const kind = classify(error);
   const [recovering, setRecovering] = useState(false);
 
   useEffect(() => {
-    if (!stale) return;
+    if (kind === "other") return;
     // Read-then-claim, so a second crash in this tab falls through to the
     // button instead of reloading forever. Declared without an initialiser:
     // every path below either assigns it or returns first.
@@ -74,14 +92,28 @@ export default function RouteErrorBoundary() {
       return;
     }
     if (alreadyTried) return;
+    if (kind === "chunk") {
+      // Nothing is cleared: offline, the cached app is what loads again.
+      window.location.reload();
+      return;
+    }
     // No setState here on purpose: this navigates away, so flipping `recovering`
     // would only queue a cascading render the reload discards. `recovering`
     // exists for the manual button, which does have to reflect its own click.
     void reloadOntoLatestBuild();
-  }, [stale]);
+  }, [kind]);
 
   const message =
     error instanceof Error ? error.message : typeof error === "string" ? error : "";
+
+  const body =
+    kind === "stale"
+      ? recovering
+        ? "Getting the latest version…"
+        : "This device is running an older copy of the app than the server. Updating will fix it."
+      : kind === "chunk"
+        ? "Part of the app didn't load. Reloading usually fixes it."
+        : "This screen hit an error it couldn't recover from.";
 
   return (
     <div
@@ -98,26 +130,28 @@ export default function RouteErrorBoundary() {
       }}
     >
       <div style={{ maxWidth: "30rem" }}>
-        <div style={{ fontSize: "2rem", marginBottom: 12 }}>{stale ? "🔄" : "⚠️"}</div>
+        <div style={{ fontSize: "2rem", marginBottom: 12 }}>{kind === "other" ? "⚠️" : "🔄"}</div>
         <h1 style={{ fontSize: "1.25rem", fontWeight: 700, margin: "0 0 10px" }}>
-          {stale ? "FalconScout needs to update" : "Something went wrong"}
+          {TITLE[kind]}
         </h1>
         <p style={{ fontSize: "0.9rem", lineHeight: 1.5, opacity: 0.8, margin: "0 0 18px" }}>
-          {stale
-            ? recovering
-              ? "Getting the latest version…"
-              : "This device is running an older copy of the app than the server. Updating will fix it."
-            : "This screen hit an error it couldn't recover from."}
+          {body}
         </p>
 
         <p style={{ fontSize: "0.8rem", lineHeight: 1.5, opacity: 0.55, margin: "0 0 18px" }}>
-          Your unsynced scouting data is safe — updating only clears cached app
-          code, never your submissions.
+          Your unsynced scouting data is safe —{" "}
+          {kind === "chunk"
+            ? "reloading never touches your submissions."
+            : "updating only clears cached app code, never your submissions."}
         </p>
 
         <div style={{ display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
           <button
             onClick={() => {
+              if (kind === "chunk") {
+                window.location.reload();
+                return;
+              }
               setRecovering(true);
               void reloadOntoLatestBuild();
             }}
@@ -134,7 +168,7 @@ export default function RouteErrorBoundary() {
               opacity: recovering ? 0.6 : 1,
             }}
           >
-            {recovering ? "Updating…" : "Update now"}
+            {kind === "chunk" ? "Reload" : recovering ? "Updating…" : "Update now"}
           </button>
           <button
             onClick={() => window.location.assign("/")}

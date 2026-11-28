@@ -13,7 +13,6 @@ import type * as adminAuth from "../adminAuth.js";
 import type * as auth from "../auth.js";
 import type * as betting from "../betting.js";
 import type * as bettingSync from "../bettingSync.js";
-import type * as crons from "../crons.js";
 import type * as eventPack from "../eventPack.js";
 import type * as events from "../events.js";
 import type * as formFormat from "../formFormat.js";
@@ -41,7 +40,6 @@ declare const fullApi: ApiFromModules<{
   auth: typeof auth;
   betting: typeof betting;
   bettingSync: typeof bettingSync;
-  crons: typeof crons;
   eventPack: typeof eventPack;
   events: typeof events;
   formFormat: typeof formFormat;

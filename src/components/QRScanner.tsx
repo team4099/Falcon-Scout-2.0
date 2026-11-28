@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useMutation } from "convex/react";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
-import { BrowserQRCodeReader } from "@zxing/browser";
+import type { BrowserQRCodeReader } from "@zxing/browser";
 import {
   ingestQRPayload,
   getScannedSubmissions,
@@ -284,29 +284,44 @@ export function QRScannerOverlay({
     setCameraError(null);
     setReady(false);
 
-    const reader = new BrowserQRCodeReader();
-    readerRef.current = reader;
-    reader
-      .decodeFromConstraints(
-        // Rear camera at a resolution high enough to read dense multi-chunk codes
-        { video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } } },
-        video,
-        (result) => {
-          // A missing result is just "no QR found in this frame"
-          if (result) handleScan(result.getText());
-        }
-      )
-      .then((c) => {
+    // zxing loads on first camera open, not with the app, so pages that only
+    // show the scan button don't download it.
+    const start = async () => {
+      const zxing = await import("@zxing/browser").catch((err: unknown) => {
+        console.error("[QRScanner] zxing failed to load", err);
+        return null;
+      });
+      if (cancelled) return;
+      if (!zxing) {
+        setCameraError("Scanner failed to load. Reconnect once and try again.");
+        return;
+      }
+
+      try {
+        // Inside the try: this runs in an async callback, so a throw here
+        // would otherwise be an unhandled rejection instead of cameraError.
+        const reader = new zxing.BrowserQRCodeReader();
+        readerRef.current = reader;
+        const c = await reader.decodeFromConstraints(
+          // Rear camera at a resolution high enough to read dense multi-chunk codes
+          { video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } } },
+          video,
+          (result) => {
+            // A missing result is just "no QR found in this frame"
+            if (result) handleScan(result.getText());
+          }
+        );
         // StrictMode / fast close: the effect was torn down before the camera opened
         if (cancelled) c.stop();
         else { controls = c; setReady(true); }
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (cancelled) return;
         setCameraError(
           err instanceof Error ? err.message : "Camera access denied or unavailable."
         );
-      });
+      }
+    };
+    void start();
 
     return () => {
       cancelled = true;

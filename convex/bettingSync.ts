@@ -2,22 +2,38 @@
 //
 // Betting used to stay open forever and every match had to be resolved by hand
 // in FalconBet's admin UI, so bets sat unpaid long after the match finished.
-// This closes betting the moment a match is scheduled to start and pays out the moment
-// TBA posts a winner, from TBA data fetched *server-side* (never client-
-// supplied, so nobody can lock or resolve a market by lying about a match). It
-// runs on a 1-minute cron and whenever a signed-in client opens the Betting
-// page. Idempotent and cheap: it returns before touching TBA if the event has
-// no market left to lock or resolve.
+// This closes betting the moment a match is scheduled to start and pays out the
+// moment TBA posts a winner, from TBA data fetched *server-side* (never client-
+// supplied, so nobody can lock or resolve a market by lying about a match).
+//
+// The work is a per-event chain of scheduled `tick` jobs, not a cron. A tick
+// syncs TBA once, then schedules the next tick for the moment something can
+// change (`nextWakeMs`): a lock time, or a results check for a match that has
+// started. When no market is left, or nothing can change, the chain stops and
+// costs nothing. A market being created or unlocked starts the chain
+// (`kickBettingSync`); a signed-in client opening the Betting page restarts it
+// if it stopped on a TBA outage, a missing key, or an error (`reviveChain`).
+// A tick on an event with nothing unresolved returns before touching TBA.
 
 import { v } from "convex/values";
 import { action, internalAction, internalMutation, internalQuery } from "./_generated/server";
+import type { ActionCtx, MutationCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
-import type { ActionCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { multiplierFor } from "./betting";
 
 const TBA_BASE = "https://www.thebluealliance.com/api/v3";
 const LEVEL_PREFIX: Record<string, string> = { qm: "Q", ef: "EF", qf: "QF", sf: "SF", f: "F" };
+
+const MIN_GAP_MS = 60_000;                   // never tick more often than this
+const RESULT_POLL_MS = 2 * 60_000;           // results check while a started match is unscored
+const SCORE_AFTER_START_MS = 4 * 60_000;     // a match is rarely scored sooner than this after its start
+const GIVE_UP_AFTER_START_MS = 3 * 60 * 60_000; // unscored this long after start: an admin resolves it
+const LIVE_WINDOW_MS = 3 * 60 * 60_000;      // a match with an actual time this recent means the event is live
+const UNKNOWN_START_RECHECK_MS = 15 * 60_000;
+const ODDS_EVERY_MS = 10 * 60_000;
+const RETRY_MS = 5 * 60_000;                 // after a failed TBA fetch
+const MAX_FAILURES = 12;                     // consecutive failures before the chain stops
 
 type TbaMatch = {
   comp_level: string;
@@ -67,6 +83,51 @@ export function shouldLock(m: TbaMatch, nowMs: number): boolean {
   return typeof start === "number" && start * 1000 <= nowMs;
 }
 
+/**
+ * When the event's markets next need a sync, from TBA's matches. Pure, so the
+ * schedule can be tested without Convex. Only markets in `unresolvedTitles`
+ * count; a market with a winner already is skipped.
+ *
+ * - Not started, start known: wake at the lock moment.
+ * - Started or locked, unscored: poll for the result, no sooner than 2 min and
+ *   no earlier than 4 min after the start.
+ * - Started more than 3 h ago and still unscored (a tie, or never scored): skip.
+ *   An admin resolves it by hand.
+ * - Start unknown: recheck in 15 min, but only while the event is live (some
+ *   match in the list has an actual time within the last 3 h).
+ *
+ * Returns the earliest wake, at least a minute out, or null when nothing needs one.
+ */
+export function nextWakeMs(matches: TbaMatch[], unresolvedTitles: Set<string>, nowMs: number): number | null {
+  const live = matches.some((m) => {
+    if (typeof m.actual_time !== "number") return false;
+    const age = nowMs - m.actual_time * 1000;
+    return age >= 0 && age <= LIVE_WINDOW_MS;
+  });
+  const candidates: number[] = [];
+
+  for (const m of matches) {
+    if (!unresolvedTitles.has(`${tbaMatchLabel(m)} — Match Winner`) || matchWinner(m)) continue;
+    const startSec = m.predicted_time ?? m.time;
+    const start = typeof startSec === "number" ? startSec * 1000 : undefined;
+
+    if (shouldLock(m, nowMs)) {
+      // Cap from the start time, else when it was played; with neither, only
+      // while the event is live, so an untimed unscored match can't poll forever.
+      const anchor = start ?? (typeof m.actual_time === "number" ? m.actual_time * 1000 : undefined);
+      if (anchor === undefined ? !live : nowMs - anchor > GIVE_UP_AFTER_START_MS) continue;
+      candidates.push(Math.max(nowMs + RESULT_POLL_MS, (anchor ?? nowMs) + SCORE_AFTER_START_MS));
+    } else if (start !== undefined) {
+      candidates.push(start);
+    } else if (live) {
+      candidates.push(nowMs + UNKNOWN_START_RECHECK_MS);
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  return Math.max(Math.min(...candidates), nowMs + MIN_GAP_MS);
+}
+
 export const openMarkets = internalQuery({
   args: { eventKey: v.string() },
   handler: async (ctx, { eventKey }) =>
@@ -90,15 +151,6 @@ export const unresolvedMarkets = internalQuery({
       .map((m) => ({ id: m._id, title: m.title })),
 });
 
-export const currentEventKey = internalQuery({
-  args: {},
-  handler: async (ctx): Promise<string | null> =>
-    (await ctx.db
-      .query("eventSettings")
-      .withIndex("by_key", (q) => q.eq("key", "current_event"))
-      .first())?.eventKey ?? null,
-});
-
 export const lockMarkets = internalMutation({
   args: { ids: v.array(v.id("bettingMarkets")) },
   handler: async (ctx, { ids }) => {
@@ -114,28 +166,39 @@ export const lockMarkets = internalMutation({
   },
 });
 
-async function syncEventMatches(
-  ctx: ActionCtx,
-  eventKey: string,
-): Promise<{ locked: number; resolved: number; totalPaid: number }> {
-  const zero = { locked: 0, resolved: 0, totalPaid: 0 };
-  if (!/^\d{4}[a-z0-9]{1,20}$/.test(eventKey)) return zero;
+type SyncResult =
+  | { status: "no-unresolved" }
+  | { status: "no-key" }
+  | { status: "fetch-failed" }
+  | {
+      status: "ok";
+      locked: number;
+      resolved: number;
+      totalPaid: number;
+      matches: TbaMatch[];
+      /** Titles of markets still open or locked after this pass. */
+      unresolvedTitles: Set<string>;
+    };
+
+async function syncEventMatches(ctx: ActionCtx, eventKey: string): Promise<SyncResult> {
+  // A malformed key has no TBA event behind it, so there is nothing to sync.
+  if (!/^\d{4}[a-z0-9]{1,20}$/.test(eventKey)) return { status: "no-unresolved" };
   const unresolved = await ctx.runQuery(internal.bettingSync.unresolvedMarkets, { eventKey });
-  if (unresolved.length === 0) return zero;
+  if (unresolved.length === 0) return { status: "no-unresolved" };
 
   const key = await ctx.runQuery(internal.tba.getKey);
-  if (!key) return zero;
+  if (!key) return { status: "no-key" };
   let matches: TbaMatch[];
   try {
     const res = await fetch(`${TBA_BASE}/event/${eventKey}/matches`, {
       headers: { "X-TBA-Auth-Key": key },
     });
-    if (!res.ok) return zero;
+    if (!res.ok) return { status: "fetch-failed" };
     matches = (await res.json()) as TbaMatch[];
   } catch {
-    return zero;
+    return { status: "fetch-failed" };
   }
-  if (!Array.isArray(matches)) return zero;
+  if (!Array.isArray(matches)) return { status: "fetch-failed" };
 
   const now = Date.now();
   const byTitle = new Map(unresolved.map((m) => [m.title, m]));
@@ -154,45 +217,207 @@ async function syncEventMatches(
 
   let resolved = 0;
   let totalPaid = 0;
+  const unresolvedTitles = new Set(unresolved.map((m) => m.title));
   for (const m of matches) {
     const winner = matchWinner(m);
     if (!winner) continue;
-    if (!byTitle.has(`${tbaMatchLabel(m)} — Match Winner`)) continue;
+    const title = `${tbaMatchLabel(m)} — Match Winner`;
+    if (!byTitle.has(title)) continue;
     const result = await ctx.runMutation(internal.betting.autoResolveMarket, {
       eventKey, matchLabel: tbaMatchLabel(m), winner,
     });
+    unresolvedTitles.delete(title); // settled now, or already closed by someone else
     if (result) {
       resolved++;
       totalPaid += result.totalPaid;
     }
   }
 
-  return { locked, resolved, totalPaid };
+  return { status: "ok", locked, resolved, totalPaid, matches, unresolvedTitles };
 }
 
-/** Called by the Betting page. Approved users only; takes no trusted input. */
+/**
+ * Called by the Betting page. Approved users only; takes no trusted input.
+ * Returns the sync's counts, then restarts the event's chain if it has stopped.
+ */
 export const syncPlayedMatches = action({
   args: { eventKey: v.string() },
   handler: async (ctx, { eventKey }): Promise<{ locked: number; resolved: number; totalPaid: number }> => {
-    if (!(await ctx.runQuery(internal.tba.isApproved))) return { locked: 0, resolved: 0, totalPaid: 0 };
-    return await syncEventMatches(ctx, eventKey);
+    const none = { locked: 0, resolved: 0, totalPaid: 0 };
+    if (!(await ctx.runQuery(internal.tba.isApproved))) return none;
+    const res = await syncEventMatches(ctx, eventKey);
+    if (res.status === "ok") {
+      // Reuse this fetch to set the next wake rather than kicking a tick that
+      // would fetch TBA again. Earliest wins, so a sooner pending tick stays.
+      await ctx.runMutation(internal.bettingSync.scheduleTick, {
+        eventKey,
+        runAt: nextWakeMs(res.matches, res.unresolvedTitles, Date.now()),
+        failures: 0,
+      });
+    } else if (res.status === "fetch-failed") {
+      await ctx.runMutation(internal.bettingSync.reviveChain, { eventKey }); // let the chain retry
+    }
+    return res.status === "ok" ? { locked: res.locked, resolved: res.resolved, totalPaid: res.totalPaid } : none;
   },
 });
 
-/** Cron entry point: the current event, so betting closes and pays out with nobody watching. */
-export const syncPlayedMatchesForCurrentEvent = internalAction({
-  args: {},
-  handler: async (ctx) => {
-    const eventKey = await ctx.runQuery(internal.bettingSync.currentEventKey);
-    if (eventKey) await syncEventMatches(ctx, eventKey);
+// ── The per-event chain ───────────────────────────────────────────────────────
+
+async function jobRow(ctx: MutationCtx, eventKey: string) {
+  return await ctx.db
+    .query("bettingSyncJobs")
+    .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
+    .first();
+}
+
+/** The scheduled job, if it is still waiting to run (not running, done, or cancelled). */
+async function pendingJob(ctx: MutationCtx, jobId: Id<"_scheduled_functions"> | undefined) {
+  if (!jobId) return null;
+  const job = await ctx.db.system.get(jobId);
+  return job?.state.kind === "pending" ? job : null;
+}
+
+/**
+ * Ask for the event's next tick at `runAt` (null = nothing needs one).
+ * Earliest wins: a pending tick that runs sooner is kept, because it may have
+ * been kicked by a market created or unlocked while this tick was running, and
+ * this tick's `runAt` was computed without that market. The kept tick
+ * recomputes when it runs, so keeping it is always safe. There is only ever
+ * one pending tick per event. Fields left out keep their stored values.
+ */
+async function writeSchedule(
+  ctx: MutationCtx,
+  eventKey: string,
+  runAt: number | null,
+  fields: { failures?: number; lastOddsAt?: number },
+): Promise<void> {
+  const row = await jobRow(ctx, eventKey);
+  const pending = await pendingJob(ctx, row?.jobId);
+  let jobId: Id<"_scheduled_functions"> | undefined;
+  let at: number | undefined;
+  if (pending && (runAt === null || pending.scheduledTime <= runAt)) {
+    jobId = pending._id;
+    at = pending.scheduledTime;
+  } else {
+    if (pending) await ctx.scheduler.cancel(pending._id);
+    jobId = runAt === null
+      ? undefined
+      : await ctx.scheduler.runAt(runAt, internal.bettingSync.tick, { eventKey });
+    at = runAt ?? undefined;
+  }
+  const state = {
+    jobId,
+    runAt: at,
+    failures: fields.failures ?? row?.failures,
+    lastOddsAt: fields.lastOddsAt ?? row?.lastOddsAt,
+  };
+  if (row) await ctx.db.patch(row._id, state);
+  else await ctx.db.insert("bettingSyncJobs", { eventKey, ...state });
+}
+
+/** Tick now, unless a pending tick already runs before `keepUntil`. Resets failures. */
+async function kick(ctx: MutationCtx, eventKey: string, keepUntil: number): Promise<void> {
+  const pending = await pendingJob(ctx, (await jobRow(ctx, eventKey))?.jobId);
+  if (pending && pending.scheduledTime <= keepUntil) return;
+  await writeSchedule(ctx, eventKey, Date.now(), { failures: 0 });
+}
+
+/** Called by the mutations that create or unlock a market: tick soon, so it locks on time. */
+export async function kickBettingSync(ctx: MutationCtx, eventKey: string): Promise<void> {
+  await kick(ctx, eventKey, Date.now() + MIN_GAP_MS);
+}
+
+/** Called by the Betting page: restart the chain only if nothing is pending. */
+export const reviveChain = internalMutation({
+  args: { eventKey: v.string() },
+  handler: async (ctx, { eventKey }): Promise<void> => {
+    await kick(ctx, eventKey, Number.POSITIVE_INFINITY);
   },
 });
+
+/** Set (or with runAt null, clear) the event's next tick. */
+export const scheduleTick = internalMutation({
+  args: {
+    eventKey: v.string(),
+    runAt: v.union(v.number(), v.null()),
+    failures: v.optional(v.number()),
+    lastOddsAt: v.optional(v.number()),
+  },
+  handler: async (ctx, { eventKey, runAt, failures, lastOddsAt }): Promise<void> => {
+    await writeSchedule(ctx, eventKey, runAt, { failures, lastOddsAt });
+  },
+});
+
+export const chainState = internalQuery({
+  args: { eventKey: v.string() },
+  handler: async (ctx, { eventKey }) => {
+    const row = await ctx.db
+      .query("bettingSyncJobs")
+      .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
+      .first();
+    return { failures: row?.failures ?? 0, lastOddsAt: row?.lastOddsAt };
+  },
+});
+
+/**
+ * One step of an event's chain: sync TBA, refresh odds when due, schedule the
+ * next wake. Stops when nothing is unresolved or the key is gone; a failed fetch
+ * retries in 5 min, and the chain stops after 12 failures in a row.
+ */
+export const tick = internalAction({
+  args: { eventKey: v.string() },
+  handler: async (ctx, { eventKey }): Promise<void> => {
+    let failures = 0;
+    try {
+      const state = await ctx.runQuery(internal.bettingSync.chainState, { eventKey });
+      failures = state.failures;
+      await runTick(ctx, eventKey, state);
+    } catch (err) {
+      // Anything unexpected retries like a TBA outage, so the chain never dies silently.
+      console.error(`betting tick failed for ${eventKey}`, err);
+      failures++;
+      await ctx.runMutation(internal.bettingSync.scheduleTick, {
+        eventKey,
+        runAt: failures >= MAX_FAILURES ? null : Date.now() + RETRY_MS,
+        failures,
+      });
+    }
+  },
+});
+
+async function runTick(
+  ctx: ActionCtx,
+  eventKey: string,
+  state: { failures: number; lastOddsAt?: number },
+): Promise<void> {
+  const res = await syncEventMatches(ctx, eventKey);
+  if (res.status === "fetch-failed") throw new Error("TBA fetch failed"); // tick's catch retries
+  if (res.status !== "ok") {
+    await ctx.runMutation(internal.bettingSync.scheduleTick, { eventKey, runAt: null, failures: 0 });
+    return;
+  }
+  const now = Date.now();
+  let lastOddsAt = state.lastOddsAt;
+  if ((lastOddsAt === undefined || now - lastOddsAt >= ODDS_EVERY_MS)
+      && (await ctx.runQuery(internal.bettingSync.openMarkets, { eventKey })).length > 0) {
+    // Odds are cosmetic next to locking and paying, so a Statbotics outage must not stop the chain.
+    await refreshOdds(ctx, eventKey).catch(() => 0);
+    lastOddsAt = now;
+  }
+  await ctx.runMutation(internal.bettingSync.scheduleTick, {
+    eventKey,
+    runAt: nextWakeMs(res.matches, res.unresolvedTitles, Date.now()),
+    failures: 0,
+    lastOddsAt,
+  });
+}
 
 // ── Odds refresh ──────────────────────────────────────────────────────────────
 // Statbotics' predictions move as results come in, and markets are written once,
 // so without this the odds stay whatever they were when an admin last pressed
 // "Generate". Only open markets nobody has bet on are touched: a placed bet
-// already locked its multiplier, and nobody's odds shift under them.
+// already locked its multiplier, and nobody's odds shift under them. Refreshed
+// from the tick, at most every 10 minutes.
 
 const STATBOTICS_HOSTS = [
   "https://api-statbotics.popcornpenguins.com/v3",
@@ -258,12 +483,3 @@ async function refreshOdds(ctx: ActionCtx, eventKey: string): Promise<number> {
   }
   return 0;
 }
-
-/** Cron entry point. */
-export const refreshOddsForCurrentEvent = internalAction({
-  args: {},
-  handler: async (ctx) => {
-    const eventKey = await ctx.runQuery(internal.bettingSync.currentEventKey);
-    if (eventKey) await refreshOdds(ctx, eventKey);
-  },
-});

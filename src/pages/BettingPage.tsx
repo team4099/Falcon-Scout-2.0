@@ -699,16 +699,13 @@ function MarketsTab({
   const createMarkets = useAdminMutation(api.betting.batchCreateMatchWinnerMarkets);
   const clearAll = useAdminMutation(api.betting.clearAllMarkets);
 
-  // Close betting on matches that have started. The server does this on a
-  // 1-minute cron too; this covers the page being open in the meantime. The
-  // action fetches TBA itself, so nothing here is trusted. Pays out bets the
-  // moment TBA posts a winner — no admin click needed.
+  // Close betting on matches that have started and pay out finished ones. The
+  // server runs its own per-event sync chain (bettingSync.ts), so this one call on
+  // mount only restarts that chain if it has stopped. The action fetches TBA
+  // itself, so nothing here is trusted. No client polling.
   const syncPlayed = useAction(api.bettingSync.syncPlayedMatches);
   useEffect(() => {
-    const run = () => { syncPlayed({ eventKey }).catch(() => {}); };
-    run();
-    const id = setInterval(run, 60_000);
-    return () => clearInterval(id);
+    syncPlayed({ eventKey }).catch(() => {});
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [eventKey]);
 

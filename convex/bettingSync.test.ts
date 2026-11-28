@@ -7,7 +7,7 @@ import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "./_generated/api";
 import schema from "./schema";
-import { matchWinner, shouldLock, tbaMatchLabel } from "./bettingSync";
+import { matchWinner, nextWakeMs, shouldLock, tbaMatchLabel } from "./bettingSync";
 
 const modules = import.meta.glob("./**/*.ts");
 const EVENT = "2026vaale1";
@@ -44,6 +44,19 @@ async function setup() {
 
 const status = (t: ReturnType<typeof convexTest>, id: string) =>
   t.run(async (ctx) => (await ctx.db.get(id as never) as { status: string }).status);
+
+/** The event's pending tick jobs, from the scheduler's own table. */
+const pendingTicks = (t: ReturnType<typeof convexTest>) =>
+  t.run(async (ctx) => (await ctx.db.system.query("_scheduled_functions").collect())
+    .filter((j) => j.name.endsWith("tick") && j.state.kind === "pending"));
+
+/** Stand-in for the pending tick starting to run: it stops being "pending". */
+const startPendingTicks = async (t: ReturnType<typeof convexTest>) => {
+  for (const j of await pendingTicks(t)) await t.run((ctx) => ctx.scheduler.cancel(j._id));
+};
+
+const chainRow = (t: ReturnType<typeof convexTest>) =>
+  t.run((ctx) => ctx.db.query("bettingSyncJobs").withIndex("by_event", (q) => q.eq("eventKey", EVENT)).first());
 
 describe("shouldLock / matchWinner / tbaMatchLabel", () => {
   test("scores or a past actual_time mean started; -1 scores and no time do not", () => {
@@ -83,6 +96,74 @@ describe("shouldLock / matchWinner / tbaMatchLabel", () => {
   });
 });
 
+// nextWakeMs runs on a fixed clock, so its expectations are exact.
+const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
+const min = (n: number) => n * 60_000;
+const sec = (ms: number) => Math.floor(ms / 1000);
+type Opts = { predictedMs?: number; actualMs?: number; scores?: [number, number]; winner?: "red" | "blue" };
+/** A TBA qualification match starting `startMs` from NOW (null: no start time). */
+const tm = (num: number, startMs: number | null, o: Opts = {}) => ({
+  comp_level: "qm", set_number: 1, match_number: num,
+  time: startMs === null ? null : sec(NOW + startMs),
+  predicted_time: o.predictedMs === undefined ? null : sec(NOW + o.predictedMs),
+  actual_time: o.actualMs === undefined ? null : sec(NOW + o.actualMs),
+  winning_alliance: o.winner ?? null,
+  alliances: { red: { score: o.scores?.[0] ?? -1 }, blue: { score: o.scores?.[1] ?? -1 } },
+});
+const titles = (...nums: number[]) => new Set(nums.map((n) => `Q${n} — Match Winner`));
+
+describe("nextWakeMs", () => {
+  test("wakes at the earliest future lock moment, using the predicted time when TBA has one", () => {
+    expect(nextWakeMs([tm(5, min(30)), tm(6, min(10))], titles(5, 6), NOW)).toBe(NOW + min(10));
+    expect(nextWakeMs([tm(7, min(5), { predictedMs: min(20) })], titles(7), NOW)).toBe(NOW + min(20));
+  });
+
+  test("a started but unscored match is polled 4 min after its start, at least 2 min out", () => {
+    expect(nextWakeMs([tm(1, -min(1))], titles(1), NOW)).toBe(NOW + min(3));
+    expect(nextWakeMs([tm(1, -min(30))], titles(1), NOW)).toBe(NOW + min(2));
+  });
+
+  test("an unscored match more than 3 h after its start is skipped for an admin", () => {
+    expect(nextWakeMs([tm(1, -min(181))], titles(1), NOW)).toBeNull();
+    expect(nextWakeMs([tm(1, -min(179))], titles(1), NOW)).toBe(NOW + min(2));
+  });
+
+  test("a played, unscored match with no start time is capped from its actual time", () => {
+    // Tie: scores in, no winner, no scheduled/predicted time.
+    expect(nextWakeMs([tm(1, null, { actualMs: -min(200), scores: [40, 40] })], titles(1), NOW)).toBeNull();
+    expect(nextWakeMs([tm(1, null, { actualMs: -min(10), scores: [40, 40] })], titles(1), NOW)).toBe(NOW + min(2));
+  });
+
+  test("a match with no start time is rechecked in 15 min only while the event is live", () => {
+    const untimed = tm(2, null);
+    expect(nextWakeMs([untimed], titles(2), NOW)).toBeNull();
+    // Another match got an actual time 30 min ago: the event is live.
+    const finished = tm(9, -min(40), { actualMs: -min(30), scores: [50, 40] });
+    expect(nextWakeMs([untimed, finished], titles(2), NOW)).toBe(NOW + min(15));
+    // Last actual time is 4 h old: not live.
+    const stale = tm(9, -min(250), { actualMs: -min(240), scores: [50, 40] });
+    expect(nextWakeMs([untimed, stale], titles(2), NOW)).toBeNull();
+  });
+
+  test("markets that are not unresolved, or already have a winner, are ignored", () => {
+    const decided = tm(3, min(5), { scores: [50, 40] });
+    const byWinnerField = tm(3, min(5), { winner: "red" });
+    const unrelated = tm(4, min(5));
+    expect(nextWakeMs([decided, unrelated], titles(3), NOW)).toBeNull();
+    expect(nextWakeMs([byWinnerField], titles(3), NOW)).toBeNull();
+    expect(nextWakeMs([unrelated], titles(3), NOW)).toBeNull();
+  });
+
+  test("null when nothing is unresolved", () => {
+    expect(nextWakeMs([], new Set(), NOW)).toBeNull();
+    expect(nextWakeMs([tm(1, min(5))], new Set(), NOW)).toBeNull();
+  });
+
+  test("never sooner than a minute out", () => {
+    expect(nextWakeMs([tm(1, min(0.5))], titles(1), NOW)).toBe(NOW + min(1));
+  });
+});
+
 describe("applyOdds", () => {
   test("updates open no-bet markets by match label, never one that has a bet", async () => {
     const { t, as, ids } = await setup();
@@ -106,6 +187,8 @@ describe("applyOdds", () => {
 
 describe("syncPlayedMatches (lock + auto-payout)", () => {
   beforeEach(() => {
+    // Fake timers: a scheduled tick must not run on its own during a test.
+    vi.useFakeTimers();
     process.env.TBA_API_KEY = "k".repeat(40);
     vi.stubGlobal("fetch", vi.fn(async () =>
       new Response(JSON.stringify([
@@ -113,7 +196,7 @@ describe("syncPlayedMatches (lock + auto-payout)", () => {
         match("qm", 1, 2, -1, -1),              // upcoming, untouched
       ]), { status: 200 })));
   });
-  afterEach(() => { delete process.env.TBA_API_KEY; vi.unstubAllGlobals(); });
+  afterEach(() => { delete process.env.TBA_API_KEY; vi.unstubAllGlobals(); vi.useRealTimers(); });
 
   test("locks the imminent/started match and pays out the finished one in the same pass", async () => {
     const { t, as, ids } = await setup();
@@ -123,6 +206,19 @@ describe("syncPlayedMatches (lock + auto-payout)", () => {
     expect(await status(t, ids.Q1)).toBe("resolved");
     expect(await status(t, ids.Q2)).toBe("open");
     expect(await status(t, ids.F1M2)).toBe("open"); // same match number, different level — not confused
+  });
+
+  test("a page open sets the next wake from its own fetch (one TBA call, no extra tick)", async () => {
+    const { t, as } = await setup();
+    const lockAt = Math.floor(Date.now() / 1000) + 30 * 60;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify([
+      { ...match("qm", 1, 2, -1, -1), time: lockAt, predicted_time: lockAt },
+    ]), { status: 200 })));
+    await as.action(api.bettingSync.syncPlayedMatches, { eventKey: EVENT });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const pending = await pendingTicks(t);
+    expect(pending).toHaveLength(1);
+    expect(pending[0].scheduledTime).toBe(lockAt * 1000);
   });
 
   test("winning bettor is paid out and the loser gets nothing, without any admin action", async () => {
@@ -192,17 +288,126 @@ describe("syncPlayedMatches (lock + auto-payout)", () => {
       .toEqual({ locked: 0, resolved: 0, totalPaid: 0 });
     expect(await status(t, ids.Q1)).toBe("open");
     expect(fetch).not.toHaveBeenCalled();
+    expect(await pendingTicks(t)).toHaveLength(0);
   });
 
-  test("no TBA call once every market is resolved/unlockable; the cron path uses the current event", async () => {
+  test("a page open whose TBA fetch fails starts a stopped chain, and leaves a pending one alone", async () => {
+    const { t, as } = await setup();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 503 })));
+    await as.action(api.bettingSync.syncPlayedMatches, { eventKey: EVENT });
+    const started = await pendingTicks(t);
+    expect(started).toHaveLength(1);
+    const jobId = (await chainRow(t))?.jobId;
+
+    await as.action(api.bettingSync.syncPlayedMatches, { eventKey: EVENT });
+    expect(await pendingTicks(t)).toHaveLength(1);
+    expect((await chainRow(t))?.jobId).toBe(jobId);
+  });
+});
+
+describe("the per-event tick chain", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    process.env.TBA_API_KEY = "k".repeat(40);
+  });
+  afterEach(() => { delete process.env.TBA_API_KEY; vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+  test("scheduleTick keeps exactly one pending tick per event, the earliest one asked for", async () => {
+    const { t } = await setup();
+    const soonest = Date.now() + 5 * 60_000;
+    const soon = Date.now() + 10 * 60_000;
+    const later = Date.now() + 60 * 60_000;
+    await t.mutation(internal.bettingSync.scheduleTick, { eventKey: EVENT, runAt: soon });
+    await t.mutation(internal.bettingSync.scheduleTick, { eventKey: EVENT, runAt: later });
+    let pending = await pendingTicks(t);
+    expect(pending).toHaveLength(1);
+    expect(pending[0].scheduledTime).toBe(soon);
+
+    await t.mutation(internal.bettingSync.scheduleTick, { eventKey: EVENT, runAt: soonest });
+    pending = await pendingTicks(t);
+    expect(pending).toHaveLength(1);
+    expect(pending[0].scheduledTime).toBe(soonest);
+    expect((await chainRow(t))?.runAt).toBe(soonest);
+  });
+
+  test("a market kicked while a tick runs is not dropped by that tick's later wake", async () => {
+    const { t } = await setup();
+    // The running tick computed its wake before the new market existed...
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("[]", { status: 200 })));
+    await t.mutation(internal.bettingSync.scheduleTick, { eventKey: EVENT, runAt: Date.now() }); // the kick
+    await t.mutation(internal.bettingSync.scheduleTick, { eventKey: EVENT, runAt: Date.now() + 60 * 60_000 });
+    await t.mutation(internal.bettingSync.scheduleTick, { eventKey: EVENT, runAt: null });
+    const pending = await pendingTicks(t);
+    expect(pending).toHaveLength(1);
+    expect(pending[0].scheduledTime).toBe(Date.now());
+  });
+
+  test("a null runAt stops the chain and clears the row's schedule once nothing is pending", async () => {
+    const { t } = await setup();
+    await t.mutation(internal.bettingSync.scheduleTick, { eventKey: EVENT, runAt: Date.now() + 60_000 });
+    await startPendingTicks(t);
+    await t.mutation(internal.bettingSync.scheduleTick, { eventKey: EVENT, runAt: null });
+    expect(await pendingTicks(t)).toHaveLength(0);
+    const row = await chainRow(t);
+    expect(row?.jobId).toBeUndefined();
+    expect(row?.runAt).toBeUndefined();
+  });
+
+  test("a tick syncs and payouts, then schedules the next wake at the next lock time", async () => {
+    const { t, ids } = await setup();
+    const lockAt = Math.floor(Date.now() / 1000) + 30 * 60;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(
+      JSON.stringify(url.includes("thebluealliance.com")
+        ? [match("qm", 1, 1, 50, 40, 1000, "red"), { ...match("qm", 1, 2, -1, -1), time: lockAt, predicted_time: lockAt }]
+        : []),
+      { status: 200 })));
+
+    await t.action(internal.bettingSync.tick, { eventKey: EVENT });
+
+    expect(await status(t, ids.Q1)).toBe("resolved");
+    const pending = await pendingTicks(t);
+    expect(pending).toHaveLength(1);
+    expect(pending[0].scheduledTime).toBe(lockAt * 1000);
+  });
+
+  test("with nothing unresolved, a tick stops the chain without calling TBA", async () => {
     const { t, ids } = await setup();
     await t.run(async (ctx) => {
-      await ctx.db.insert("eventSettings", { key: "current_event", eventKey: EVENT, eventName: "x", updatedAt: 1 });
+      for (const id of Object.values(ids)) await ctx.db.patch(id as never, { status: "cancelled" });
     });
-    await t.action(internal.bettingSync.syncPlayedMatchesForCurrentEvent, {});
-    expect(await status(t, ids.Q1)).toBe("resolved");
-    (fetch as unknown as ReturnType<typeof vi.fn>).mockClear();
-    await t.action(internal.bettingSync.syncPlayedMatchesForCurrentEvent, {}); // Q2/F1M2 still open → still fetches
-    expect((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("[]", { status: 200 })));
+    await t.action(internal.bettingSync.tick, { eventKey: EVENT });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await pendingTicks(t)).toHaveLength(0);
+  });
+
+  test("without a TBA key the chain stops", async () => {
+    const { t } = await setup();
+    delete process.env.TBA_API_KEY;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("[]", { status: 200 })));
+    await t.action(internal.bettingSync.tick, { eventKey: EVENT });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await pendingTicks(t)).toHaveLength(0);
+  });
+
+  test("a failed TBA fetch retries in 5 min, and the chain stops after 12 failures in a row", async () => {
+    const { t } = await setup();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 503 })));
+
+    await t.action(internal.bettingSync.tick, { eventKey: EVENT });
+    const retry = await pendingTicks(t);
+    expect(retry).toHaveLength(1);
+    expect(retry[0].scheduledTime).toBe(Date.now() + 5 * 60_000);
+
+    for (let i = 2; i <= 11; i++) {
+      await startPendingTicks(t);
+      await t.action(internal.bettingSync.tick, { eventKey: EVENT });
+    }
+    expect(await pendingTicks(t)).toHaveLength(1);
+
+    await startPendingTicks(t);
+    await t.action(internal.bettingSync.tick, { eventKey: EVENT });
+    expect(await pendingTicks(t)).toHaveLength(0);
+    expect((await chainRow(t))?.failures).toBe(12);
   });
 });

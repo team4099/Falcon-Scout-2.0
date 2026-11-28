@@ -407,6 +407,19 @@ export default defineSchema({
     .index("by_event_match", ["eventKey", "matchNumber"])
     .index("by_status",      ["status"]),
 
+  // The per-event betting sync chain (bettingSync.ts). One row per event:
+  // jobId is the pending `tick` scheduled function (absent when the chain is
+  // stopped), runAt its wake time, failures the consecutive TBA fetch failures,
+  // lastOddsAt when Statbotics odds were last refreshed. Optional fields and a
+  // new table only, so cached clients are unaffected.
+  bettingSyncJobs: defineTable({
+    eventKey:   v.string(),
+    jobId:      v.optional(v.id("_scheduled_functions")),
+    runAt:      v.optional(v.number()),
+    failures:   v.optional(v.number()),
+    lastOddsAt: v.optional(v.number()),
+  }).index("by_event", ["eventKey"]),
+
   // Individual bets placed by users. One per user per market, enforced in
   // placeBet via the by_market_user index — a bet cannot be raised or retracted.
   bets: defineTable({

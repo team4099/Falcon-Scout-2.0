@@ -27,9 +27,9 @@ export default defineConfig({
       workbox: {
         // Cache ALL static build output
         globPatterns: ['**/*.{js,ts,css,html,ico,png,jpg,jpeg,gif,svg,woff,woff2,ttf,eot,webp,json}'],
-        // The main bundle is already ~2.1 MiB; keep plenty of headroom so a
-        // growing bundle never silently drops out of the precache manifest
-        // (workbox skips oversized files with only a build-log warning).
+        // Routes are code-split, but keep this limit as headroom so no chunk
+        // silently drops out of the precache manifest (workbox skips oversized
+        // files with only a build-log warning).
         maximumFileSizeToCacheInBytes: 8 * 1024 * 1024, // 8 MiB (default is 2 MiB)
 
         // SPA navigation fallback — any document request that misses the cache
