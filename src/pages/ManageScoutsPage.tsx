@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef } from "react";
 import { useQuery, useMutation } from "convex/react";
 import { useAdminMutation } from "@/hooks/useAdminMutation";
 import { useCached } from "@/hooks/useCached";
+import { useEventSubmissions } from "@/hooks/useEventSubmissions";
 import { scoutLabel } from "@/lib/scoutName";
 import { api } from "../../convex/_generated/api";
 import { useUIStore } from "@/store/uiStore";
@@ -522,10 +523,7 @@ export default function ManageScoutsPage() {
   const offRoster = (everyUser ?? [])
     .filter((u) => u.onRoster === false && !u.isGuest)
     .sort((a, b) => displayName(a).localeCompare(displayName(b)));
-  const submissions = useQuery(
-    api.forms.listSubmissionSummaries,
-    currentEvent ? { eventKey } : "skip"
-  ) as Submission[] | undefined;
+  const submissions: Submission[] | undefined = useEventSubmissions(eventKey);
   const allPreferences = useQuery(
     api.schedules.listAllPreferences,
     currentEvent ? { eventKey } : "skip"

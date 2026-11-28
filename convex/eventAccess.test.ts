@@ -47,7 +47,7 @@ describe("reports are tied to their event", () => {
     const { admin, scout, report } = await setup();
     const current = async () => (await scout.query(api.events.getCurrentEvent, {}))!.eventKey;
     const shown = async () =>
-      (await scout.query(api.forms.listSubmissions, { eventKey: await current() })).map((s) => s.matchNumber);
+      (await scout.query(api.forms.submissionsSince, { eventKey: await current(), since: 0 }))!.rows.map((s) => s.matchNumber);
 
     await admin.mutation(api.events.setCurrentEvent, { eventKey: OLD, eventName: "Champs" });
     await report(OLD, 1);
@@ -82,8 +82,7 @@ describe("who can open an event", () => {
   test("a team account reads any event by key, roster or not", async () => {
     const { scout, report } = await setup();
     await report(OLD, 1);
-    expect(await scout.query(api.forms.listSubmissions, { eventKey: OLD })).toHaveLength(1);
-    expect(await scout.query(api.forms.listSubmissionSummaries, { eventKey: OLD })).toHaveLength(1);
+    expect((await scout.query(api.forms.submissionsSince, { eventKey: OLD, since: 0 }))!.rows).toHaveLength(1);
   });
 
   test("an approved guest sees nothing until they are added to that event", async () => {
@@ -91,7 +90,7 @@ describe("who can open an event", () => {
     const id = await report(OLD, 1);
     await report(NEW, 2);
 
-    expect(await guest.query(api.forms.listSubmissions, { eventKey: OLD })).toEqual([]);
+    expect(await guest.query(api.forms.submissionsSince, { eventKey: OLD, since: 0 })).toBeNull();
     expect(await guest.query(api.forms.getTeamSubmissions, { eventKey: OLD, teamNumber: 4099 })).toEqual([]);
     expect(await guest.query(api.forms.getSubmission, { id })).toBeNull();
     expect(await guest.query(api.schedules.listMatchAssignments, { eventKey: OLD })).toEqual([]);
@@ -100,10 +99,10 @@ describe("who can open an event", () => {
     expect((await guest.query(api.events.listEvents, {}))).toEqual({ isGuest: true, events: [] });
 
     await addGuestTo(OLD);
-    expect(await guest.query(api.forms.listSubmissions, { eventKey: OLD })).toHaveLength(1);
+    expect((await guest.query(api.forms.submissionsSince, { eventKey: OLD, since: 0 }))!.rows).toHaveLength(1);
     expect(await guest.query(api.forms.getSubmission, { id })).not.toBeNull();
     // Still only that event.
-    expect(await guest.query(api.forms.listSubmissions, { eventKey: NEW })).toEqual([]);
+    expect(await guest.query(api.forms.submissionsSince, { eventKey: NEW, since: 0 })).toBeNull();
     expect((await guest.query(api.events.listEvents, {}))?.events.map((e) => e.eventKey)).toEqual([OLD]);
   });
 

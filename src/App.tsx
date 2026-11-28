@@ -42,6 +42,7 @@ import {
 import { useOfflineSync } from "@/hooks/useOfflineSync";
 import { useEventPackSync } from "@/hooks/useEventPack";
 import { clearAllPacks, withTimeout } from "@/lib/eventPack";
+import { clearSubmissionCache } from "@/lib/submissionSync";
 import { useBackendReachable } from "@/hooks/useBackendReachable";
 import { useUIStore } from "@/store/uiStore";
 
@@ -310,14 +311,22 @@ function AuthenticatedApp() {
     // Scouts to a guest is misleading and invites errors.
     setAdminMode(false);
     setViewEvent(null); // likewise: the next account must start on the current event
-    // The offline event pack is per scout; the next account must not see it.
-    // Best effort: a blocked IndexedDB (another tab mid-upgrade) must not stop
-    // sign-out, and visiblePack already hides other scouts' packs. So wait at
-    // most 1.5 s for the clear, then always sign out.
+    // The offline event pack and the submissions copy are per scout; the next
+    // account must not see either. Best effort: a blocked IndexedDB (another
+    // tab mid-upgrade) must not stop sign-out, and visiblePack already hides
+    // other scouts' packs. So wait at most 1.5 s for each clear, then always sign out.
+    // The submissions copy is cleared after signOut. Cleared before, a mounted
+    // screen would re-download it while still signed in and write it back.
+    // After, the auth gate unmounts every screen as Convex drops the token
+    // (and offline there is no socket), so nothing re-downloads it.
     try {
       await withTimeout(clearAllPacks(), 1500);
     } finally {
-      await signOut();
+      try {
+        await signOut();
+      } finally {
+        await withTimeout(clearSubmissionCache(), 1500);
+      }
     }
     navigate("/login");
   }

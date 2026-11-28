@@ -15,7 +15,7 @@ export function useCached<T>(live: T | undefined, cacheKey: string): T | undefin
   // The fallback is re-read whenever the key changes, not captured once.
   //
   // This used to be a ref seeded on the first render only. Most call sites key
-  // on something that moves — `submissions_${eventKey}`, `betting_pool_${id}` —
+  // on something that moves — `event_templates_${eventKey}`, `betting_pool_${id}` —
   // so the ref kept the PREVIOUS key's value and handed it back while `live`
   // was undefined: a flash of the old event's data online, and permanently
   // offline, where the query never resolves at all.

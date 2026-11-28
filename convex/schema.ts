@@ -117,7 +117,19 @@ export default defineSchema({
     .index("by_template_event", ["templateId", "eventKey"])
     // Used to tell a scout's first submission for a match apart from a repeat,
     // so only the first one pays out. See awardOncePerMatch in forms.ts.
-    .index("by_scout_event_match", ["scoutId", "eventKey", "matchNumber"]),
+    .index("by_scout_event_match", ["scoutId", "eventKey", "matchNumber"])
+    // Delta sync: rows newer than a client's cursor (forms.submissionsSince).
+    .index("by_event_synced", ["eventKey", "syncedAt"]),
+
+  // Every formSubmissions row ever deleted, so delta-synced clients can drop
+  // rows deleted after their cursor (forms.submissionsSince). Distinct from
+  // submissionTombstones, which carry coin/assignment semantics and are never
+  // read for sync. Written by deleteSubmissionRow in forms.ts.
+  submissionDeletions: defineTable({
+    eventKey: v.string(),
+    submissionId: v.string(),
+    deletedAt: v.number(),
+  }).index("by_event_deleted", ["eventKey", "deletedAt"]),
 
   // What an admin-deleted match/pit submission was for. The scout did the work,
   // so the assignment stays ticked off in My Assignments and re-submitting it

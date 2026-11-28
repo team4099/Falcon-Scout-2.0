@@ -230,7 +230,7 @@ export const purgeLegacyChecklists = internalMutation({
         .query("formSubmissions")
         .filter((q) => q.eq(q.field("templateId"), t._id))
         .collect();
-      for (const s of subs) await ctx.db.delete(s._id);
+      for (const s of subs) await deleteSubmissionRow(ctx, s);
       submissions += subs.length;
       await ctx.db.delete(t._id);
       templates++;
@@ -676,6 +676,22 @@ async function deletePhotos(ctx: MutationCtx, data: string): Promise<void> {
 }
 
 /**
+ * Delete a formSubmissions row and log it, so delta-synced clients drop it (see
+ * submissionsSince). Every delete of a submission goes through here.
+ */
+async function deleteSubmissionRow(
+  ctx: MutationCtx,
+  sub: Pick<Doc<"formSubmissions">, "_id" | "eventKey">,
+): Promise<void> {
+  await ctx.db.insert("submissionDeletions", {
+    eventKey: sub.eventKey,
+    submissionId: sub._id,
+    deletedAt: Date.now(),
+  });
+  await ctx.db.delete(sub._id);
+}
+
+/**
  * A photo the report can't use (missing, not a jpeg/png/webp, or over the size
  * cap) is blanked and its file deleted. The report itself is still saved.
  */
@@ -937,32 +953,42 @@ export const getMySubmissions = query({
   },
 });
 
-export const listSubmissions = query({
-  args: {
-    eventKey: v.string(),
-  },
-  handler: async (ctx, { eventKey }) => {
-    if (!(await canViewEvent(ctx, eventKey))) return [];
-    return await ctx.db
-      .query("formSubmissions")
-      .withIndex("by_event_team", (q) => q.eq("eventKey", eventKey))
-      .collect();
-  },
-});
+/** Most rows one submissionsSince call returns. */
+export const SUBMISSIONS_PAGE = 300;
 
-// listSubmissions minus `data` — for list screens (Manage Scouts, Submissions
-// feed) that only show who/what/when. `data` can hold base64 photos, and a
-// Convex subscription re-sends the whole result on every new submission, so
-// omitting it keeps those pages light. Open one with getSubmission.
-export const listSubmissionSummaries = query({
-  args: { eventKey: v.string() },
-  handler: async (ctx, { eventKey }) => {
-    if (!(await canViewEvent(ctx, eventKey))) return [];
-    const rows = await ctx.db
+/**
+ * Delta sync of an event's submissions. A client keeps its own copy and passes
+ * `since` = the newest syncedAt it holds, so each re-run ships only what changed.
+ * `more` means rows remain: page on by passing the last row's syncedAt as `since`.
+ * `deletedIds` lists submissionDeletions for the event with deletedAt > since.
+ *
+ * Clients should subscribe with a cursor slightly behind their newest row: a
+ * submission can commit with a syncedAt older than rows already seen, and that
+ * overlap is what absorbs it. A past event's subscription never re-runs, since
+ * Convex only invalidates a query on the index ranges it read.
+ *
+ * Null when the caller can't view the event (see canViewEvent).
+ */
+export const submissionsSince = query({
+  args: { eventKey: v.string(), since: v.number() },
+  handler: async (ctx, { eventKey, since }) => {
+    if (!(await canViewEvent(ctx, eventKey))) return null;
+    const found = await ctx.db
       .query("formSubmissions")
-      .withIndex("by_event_team", (q) => q.eq("eventKey", eventKey))
-      .collect();
-    return rows.map(({ data: _data, ...summary }) => summary);
+      .withIndex("by_event_synced", (q) => q.eq("eventKey", eventKey).gt("syncedAt", since))
+      .order("asc")
+      .take(SUBMISSIONS_PAGE + 1);
+    const deleted = await ctx.db
+      .query("submissionDeletions")
+      .withIndex("by_event_deleted", (q) => q.eq("eventKey", eventKey).gt("deletedAt", since))
+      // A bound, not a page: an event has ~600 reports, so 5000 deletions past
+      // one cursor would mean something else is wrong.
+      .take(5000);
+    return {
+      rows: found.slice(0, SUBMISSIONS_PAGE),
+      more: found.length > SUBMISSIONS_PAGE,
+      deletedIds: deleted.map((d) => d.submissionId),
+    };
   },
 });
 
@@ -1005,7 +1031,7 @@ export const deleteSubmission = mutation({
         matchNumber: sub.matchNumber, compLevel: sub.compLevel, teamNumber: sub.teamNumber,
       });
     }
-    await ctx.db.delete(id);
+    await deleteSubmissionRow(ctx, sub);
     await deletePhotos(ctx, sub.data);
   },
 });
@@ -1028,7 +1054,7 @@ export const deleteMySubmission = mutation({
       .first();
     if (!sub || sub.scoutId !== userId) return false;
     await reverseReward(ctx, sub);
-    await ctx.db.delete(sub._id);
+    await deleteSubmissionRow(ctx, sub);
     await deletePhotos(ctx, sub.data);
     return true;
   },
@@ -1054,7 +1080,7 @@ export const deleteSubmissions = mutation({
       .collect();
     const toDelete = scoutId ? rows.filter((r) => r.scoutId === scoutId) : rows;
     await Promise.all(toDelete.map(async (r) => {
-      await ctx.db.delete(r._id);
+      await deleteSubmissionRow(ctx, r);
       await deletePhotos(ctx, r.data);
     }));
     return toDelete.length;

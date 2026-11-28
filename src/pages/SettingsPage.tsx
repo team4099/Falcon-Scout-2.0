@@ -39,6 +39,7 @@ import {
   statboticsHostLabel,
   type StatboticsHealth,
 } from "@/lib/api";
+import { clearSubmissionCache } from "@/lib/submissionSync";
 import { useUIStore } from "@/store/uiStore";
 
 // ── TBA API key card ──────────────────────────────────────────────────────────
@@ -455,6 +456,7 @@ export default function SettingsPage() {
 
   function handleClearCache() {
     clearApiCache();
+    void clearSubmissionCache();
     setClearCacheConfirm(false);
     toast.success("Cache cleared — data will refresh on next load.");
   }

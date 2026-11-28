@@ -8,8 +8,9 @@
  */
 import { convexTest } from "convex-test";
 import { describe, expect, test } from "vitest";
-import { api } from "./_generated/api";
+import { api, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
+import { SUBMISSIONS_PAGE } from "./forms";
 import schema from "./schema";
 
 const modules = import.meta.glob("./**/*.ts");
@@ -534,5 +535,164 @@ describe("photo storage", () => {
     expect(await t.query(api.forms.photoUrl, { storageId: photo })).toBeNull();
     // A malformed ref answers null instead of throwing during render.
     expect(await scout.query(api.forms.photoUrl, { storageId: "not-an-id" })).toBeNull();
+  });
+});
+
+describe("submissionsSince", () => {
+  const EVENT = "2026vaale";
+  const OTHER = "2025chcmp";
+
+  async function scoutAndTemplate(t: ReturnType<typeof convexTest>) {
+    return t.run(async (ctx) => ({
+      scoutId: await ctx.db.insert("users", { name: "Scout", email: "scout@team4099.com" }),
+      templateId: await ctx.db.insert("formTemplates", { name: "Match", fields: [], isActive: true }),
+    }));
+  }
+
+  test("returns only this event's rows newer than since, oldest first, with full rows", async () => {
+    const t = convexTest(schema, modules);
+    const { scoutId, templateId } = await scoutAndTemplate(t);
+    await t.run(async (ctx) => {
+      const rows = [
+        { syncedAt: 30, eventKey: EVENT },
+        { syncedAt: 10, eventKey: EVENT },
+        { syncedAt: 20, eventKey: EVENT },
+        { syncedAt: 40, eventKey: EVENT },
+        { syncedAt: 25, eventKey: OTHER },
+      ];
+      for (const { syncedAt, eventKey } of rows) {
+        await ctx.db.insert("formSubmissions", {
+          templateId, eventKey, matchNumber: syncedAt, teamNumber: 4099,
+          data: JSON.stringify({ n: syncedAt }), syncedAt,
+        });
+      }
+    });
+    const scout = t.withIdentity({ subject: scoutId, issuer: "test" });
+    const since = async (cursor: number) =>
+      (await scout.query(api.forms.submissionsSince, { eventKey: EVENT, since: cursor }))!;
+
+    const page = await since(15);
+    expect(page.rows.map((r) => r.syncedAt)).toEqual([20, 30, 40]);
+    expect(page.rows[0].data).toBe('{"n":20}');
+    expect(page.more).toBe(false);
+    expect(page.deletedIds).toEqual([]);
+    expect((await since(40)).rows).toEqual([]);
+  });
+
+  test(`pages ${SUBMISSIONS_PAGE} rows at a time, and more is false on the last page`, async () => {
+    const t = convexTest(schema, modules);
+    const { scoutId, templateId } = await scoutAndTemplate(t);
+    await t.run(async (ctx) => {
+      for (let i = 1; i <= SUBMISSIONS_PAGE + 1; i++) {
+        await ctx.db.insert("formSubmissions", {
+          templateId, eventKey: EVENT, matchNumber: i, teamNumber: 4099,
+          data: "{}", syncedAt: i,
+        });
+      }
+    });
+    const scout = t.withIdentity({ subject: scoutId, issuer: "test" });
+
+    const first = (await scout.query(api.forms.submissionsSince, { eventKey: EVENT, since: 0 }))!;
+    expect(first.rows).toHaveLength(SUBMISSIONS_PAGE);
+    expect(first.more).toBe(true);
+
+    const cursor = first.rows[first.rows.length - 1].syncedAt;
+    const second = (await scout.query(api.forms.submissionsSince, { eventKey: EVENT, since: cursor }))!;
+    expect(second.rows.map((r) => r.syncedAt)).toEqual([SUBMISSIONS_PAGE + 1]);
+    expect(second.more).toBe(false);
+  });
+
+  // Each delete path must report its ids to a client whose cursor is behind the
+  // delete, and stop reporting them to one that has caught up past it.
+  async function eventSetup() {
+    const t = convexTest(schema, modules);
+    const { scoutId, templateId } = await scoutAndTemplate(t);
+    const insertRow = (matchNumber: number, extra: { scoutId?: Id<"users">; offlineId?: string } = {}) =>
+      t.run((ctx) => ctx.db.insert("formSubmissions", {
+        templateId, eventKey: EVENT, matchNumber, teamNumber: 4099,
+        data: "{}", syncedAt: matchNumber, ...extra,
+      }));
+    return {
+      t,
+      scoutId,
+      insertRow,
+      scout: t.withIdentity({ subject: scoutId, issuer: "test" }),
+      admin: t.withIdentity(admin),
+    };
+  }
+
+  test("deleteSubmission (admin) is reported as deleted", async () => {
+    const { admin, scout, insertRow } = await eventSetup();
+    const id = await insertRow(1);
+    await admin.mutation(api.forms.deleteSubmission, { id });
+
+    const behind = (await scout.query(api.forms.submissionsSince, { eventKey: EVENT, since: 0 }))!;
+    expect(behind.deletedIds).toEqual([id]);
+    expect(behind.rows).toEqual([]);
+    const caughtUp = Date.now();
+    expect((await scout.query(api.forms.submissionsSince, { eventKey: EVENT, since: caughtUp }))!.deletedIds)
+      .toEqual([]);
+  });
+
+  test("deleteMySubmission (a scout's own form) is reported as deleted", async () => {
+    const { scout, scoutId, insertRow } = await eventSetup();
+    const id = await insertRow(1, { scoutId, offlineId: "mine" });
+    expect(await scout.mutation(api.forms.deleteMySubmission, { offlineId: "mine" })).toBe(true);
+
+    expect((await scout.query(api.forms.submissionsSince, { eventKey: EVENT, since: 0 }))!.deletedIds)
+      .toEqual([id]);
+    expect((await scout.query(api.forms.submissionsSince, { eventKey: EVENT, since: Date.now() }))!.deletedIds)
+      .toEqual([]);
+  });
+
+  test("deleteSubmissions reports every row it removes, per scout or event-wide", async () => {
+    const { admin, scout, scoutId, insertRow } = await eventSetup();
+    const mine1 = await insertRow(1, { scoutId });
+    const mine2 = await insertRow(2, { scoutId });
+    const unassigned = await insertRow(3);
+
+    expect(await admin.mutation(api.forms.deleteSubmissions, { eventKey: EVENT, scoutId })).toBe(2);
+    const afterScout = (await scout.query(api.forms.submissionsSince, { eventKey: EVENT, since: 0 }))!;
+    expect([...afterScout.deletedIds].sort()).toEqual([mine1, mine2].sort());
+
+    expect(await admin.mutation(api.forms.deleteSubmissions, { eventKey: EVENT })).toBe(1);
+    const afterAll = (await scout.query(api.forms.submissionsSince, { eventKey: EVENT, since: 0 }))!;
+    expect([...afterAll.deletedIds].sort()).toEqual([mine1, mine2, unassigned].sort());
+  });
+
+  test("purgeLegacyChecklists logs the submissions it deletes", async () => {
+    const t = convexTest(schema, modules);
+    const id = await t.run(async (ctx) => {
+      const templateId = await ctx.db.insert("formTemplates", {
+        name: "Old checklist", formType: "checklist", fields: [], isActive: true,
+      });
+      return ctx.db.insert("formSubmissions", {
+        templateId, eventKey: EVENT, matchNumber: 1, teamNumber: 4099, data: "{}", syncedAt: 1,
+      });
+    });
+
+    await t.mutation(internal.forms.purgeLegacyChecklists, {});
+
+    const logged = await t.run((ctx) => ctx.db.query("submissionDeletions").collect());
+    expect(logged.map((d) => ({ eventKey: d.eventKey, submissionId: d.submissionId }))).toEqual([
+      { eventKey: EVENT, submissionId: id },
+    ]);
+  });
+
+  test("a guest not on the event roster gets null until they are added", async () => {
+    const t = convexTest(schema, modules);
+    const guestId = await t.run(async (ctx) => {
+      await ctx.db.insert("guestAccess", { email: "guest@example.org", status: "approved", requestedAt: 1 });
+      return ctx.db.insert("users", { name: "Guest", email: "guest@example.org" });
+    });
+    const guest = t.withIdentity({ subject: guestId, issuer: "test" });
+
+    expect(await guest.query(api.forms.submissionsSince, { eventKey: EVENT, since: 0 })).toBeNull();
+
+    await t.run((ctx) => ctx.db.insert("eventRoster", {
+      eventKey: EVENT, userId: guestId, addedAt: 1, addedBy: guestId,
+    }));
+    expect(await guest.query(api.forms.submissionsSince, { eventKey: EVENT, since: 0 }))
+      .toEqual({ rows: [], more: false, deletedIds: [] });
   });
 });

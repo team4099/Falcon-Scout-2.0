@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "convex/react";
 import { api } from "../../convex/_generated/api";
 import { useCached } from "@/hooks/useCached";
+import { useEventSubmissions } from "@/hooks/useEventSubmissions";
 import { convexCacheGet } from "@/lib/convexCache";
 import {
   fetchStatboticsEventTeams,
@@ -56,8 +57,7 @@ export function useEventTeamData(
 ) {
   const eventYear = eventKey ? Number(eventKey.slice(0, 4)) : new Date().getFullYear();
 
-  const allSubmissionsLive = useQuery(api.forms.listSubmissions, eventKey ? { eventKey } : "skip");
-  const allSubmissions = useCached(allSubmissionsLive, `submissions_${eventKey}`) as EventSubmission[] | undefined;
+  const allSubmissions: EventSubmission[] | undefined = useEventSubmissions(eventKey);
 
   // The forms as THIS event was scouted with them, not as they are today: a
   // past event keeps its own fields and its own "active" form of each type

@@ -20,7 +20,7 @@ export interface Submission {
   teamNumber?: number;
   compLevel?: "qm" | "elim";
   scoutId?: string;
-  /** Absent on list summaries (forms.listSubmissionSummaries); the modal fetches it. */
+  /** Absent when a caller has no answers loaded; the modal then fetches them (forms.getSubmission). */
   data?: string;
   syncedAt: number;
 }

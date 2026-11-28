@@ -205,6 +205,18 @@ Do these once, in order:
 
 ---
 
+### Rollout: submissions delta-sync (2026-11-27)
+
+- **Not backward compatible:** `forms:listSubmissions` and
+  `forms:listSubmissionSummaries` are gone; event pages read
+  `forms:submissionsSince`. A cached old build's Dashboard / Data Viewer /
+  Picklist / Matches / Submissions / Manage Scouts error until it reloads.
+  Deploy between events and have every device take the update first. (New
+  prod starts empty, so this only bites dev or a mid-season deploy.)
+- Additive schema: `by_event_synced` index on `formSubmissions`, new
+  `submissionDeletions` table. No migration. Devices download each event's
+  reports once into IndexedDB (`falconscout_subs`), then only new rows.
+
 ### Rollout: Spying, Multiple Choice, checklist removal (2026-09-27)
 
 - **Update every scout device before using the new pieces.** A cached old

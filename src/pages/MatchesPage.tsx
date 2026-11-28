@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from "react";
 import { useQuery } from "convex/react";
 import { useCached } from "@/hooks/useCached";
 import { useCurrentEvent } from "@/hooks/useCurrentEvent";
+import { useEventSubmissions } from "@/hooks/useEventSubmissions";
 import { api } from "../../convex/_generated/api";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { CalendarDays, Shield } from "lucide-react";
@@ -392,10 +393,8 @@ export default function MatchesPage() {
   const eventKey = currentEvent?.eventKey ?? "";
   const eventYear = eventKey ? Number(eventKey.slice(0, 4)) : new Date().getFullYear();
 
-  // Scouting submissions for this event
-  const allSubsLive = useQuery(api.forms.listSubmissions, eventKey ? { eventKey } : "skip");
-  const allSubs = useCached(allSubsLive, `submissions_${eventKey}`) as
-    Array<{ teamNumber: number; matchNumber: number; data: string }> | null;
+  // Scouting submissions for this event (shared store: hooks/useEventSubmissions)
+  const allSubs = useEventSubmissions(eventKey);
 
   // The match form this event was scouted with (forms.listEventTemplates).
   const templatesLive = useQuery(api.forms.listEventTemplates, eventKey ? { eventKey } : "skip");

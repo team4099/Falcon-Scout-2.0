@@ -1,10 +1,11 @@
 // Admin-only feed of every form submitted at the current event, newest first.
-// Reads forms.listSubmissionSummaries (no answer data; same rows Data Viewer uses)
-// (no new data exposure); deleting from the detail modal is requireAdmin.
+// Reads the shared event store (hooks/useEventSubmissions, the same rows Data
+// Viewer uses); deleting from the detail modal is requireAdmin.
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "convex/react";
 import { api } from "../../convex/_generated/api";
 import { useCurrentEvent } from "@/hooks/useCurrentEvent";
+import { useEventSubmissions } from "@/hooks/useEventSubmissions";
 import { useUIStore } from "@/store/uiStore";
 import {
   SubmissionDetailModal,
@@ -43,9 +44,7 @@ export default function SubmissionsPage() {
   const { isAdminMode } = useUIStore();
   const currentEvent = useCurrentEvent();
   const eventKey = currentEvent?.eventKey ?? "";
-  const submissions = useQuery(api.forms.listSubmissionSummaries, eventKey ? { eventKey } : "skip") as
-    | Submission[]
-    | undefined;
+  const submissions: Submission[] | undefined = useEventSubmissions(eventKey);
   // This event's forms as they were scouted (incl. since-edited or deleted ones).
   const templates = useQuery(api.forms.listEventTemplates, eventKey ? { eventKey } : "skip") as
     | FormTemplate[]
