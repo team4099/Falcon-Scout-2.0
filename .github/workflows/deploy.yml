@@ -58,11 +58,58 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # A deploy key looks like `prod:<deployment-name>|<token>` (`dev:` for a
+      # dev deployment, which this project currently serves live). If it names a
+      # different deployment than VITE_CONVEX_URL, the backend lands in one
+      # place and the bundle talks to another (or to an abandoned, disabled
+      # one). Compare before deploying anything. The key is never printed.
+      - name: Check deploy key matches VITE_CONVEX_URL
+        run: |
+          case "$CONVEX_DEPLOY_KEY" in
+            prod:*|dev:*) ;;
+            *) echo "::error::CONVEX_DEPLOY_KEY is missing or malformed (expected prod:<name>|... or dev:<name>|...)"; exit 1 ;;
+          esac
+          key_name="${CONVEX_DEPLOY_KEY#*:}"
+          key_name="${key_name%%|*}"
+          url_name="${VITE_CONVEX_URL#https://}"
+          url_name="${url_name%%.*}"
+          if [ "$key_name" != "$url_name" ]; then
+            echo "::error::CONVEX_DEPLOY_KEY targets '$key_name' but VITE_CONVEX_URL points at '$url_name'. Update the secrets so both name the same deployment."
+            exit 1
+          fi
+          echo "Deploy key and VITE_CONVEX_URL both target $key_name"
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+          VITE_CONVEX_URL: ${{ secrets.VITE_CONVEX_URL }}
+
+      # ALLOW_DEV_LOGIN turns on one-click admin sign-in with no password. It is
+      # for local development only; on the deployment this site talks to it
+      # would hand admin to anyone who opens the login page. Only its presence
+      # is checked: the value is never printed.
+      - name: Check ALLOW_DEV_LOGIN is not set on the target deployment
+        run: |
+          value="$(npx convex env get ALLOW_DEV_LOGIN 2>/dev/null)"
+          if [ -n "$value" ]; then
+            echo "::error::ALLOW_DEV_LOGIN is set on the deployment this deploy targets. Remove it (Convex dashboard -> Settings -> Environment Variables) before deploying."
+            exit 1
+          fi
+          echo "ALLOW_DEV_LOGIN is not set"
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+
       # ── Step 1: Deploy Convex backend ────────────────────────────────────
       # npx convex deploy pushes schema + functions to the production deployment
       # associated with CONVEX_DEPLOY_KEY. It does NOT build the frontend.
+      # A `dev:` key (this project currently serves its live site from a dev
+      # deployment) pushes with `convex dev --once`; `convex deploy` is the
+      # production path and would treat any other key as prod or preview.
       - name: Deploy Convex backend
-        run: npx convex deploy
+        run: |
+          case "$CONVEX_DEPLOY_KEY" in
+            dev:*) npx convex dev --once ;;
+            prod:*) npx convex deploy ;;
+            *) echo "::error::Unexpected CONVEX_DEPLOY_KEY type"; exit 1 ;;
+          esac
         env:
           CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
 
