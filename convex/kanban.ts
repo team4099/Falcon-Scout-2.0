@@ -132,21 +132,6 @@ export const getBoardCards = query({
   },
 });
 
-export const addCard = mutation({
-  args: {
-    boardId: v.id("kanbanBoards"),
-    columnId: v.string(),
-    teamNumber: v.number(),
-    eventKey: v.string(),
-    notes: v.optional(v.string()),
-    position: v.number(),
-  },
-  handler: async (ctx, args) => {
-    await getBoardForWrite(ctx, args.boardId);
-    return await ctx.db.insert("kanbanCards", args);
-  },
-});
-
 /** Confirm the caller may write to the board a card sits on, and return the card. */
 async function requireCardAccess(ctx: MutationCtx, cardId: Id<"kanbanCards">) {
   const card = await ctx.db.get(cardId);

@@ -46,9 +46,8 @@ type MarketStatus = "open" | "locked" | "resolved" | "cancelled";
 interface BetOption {
   id: string;
   label: string;
-  /** Statbotics win probability, 1-99. `seedPool` is the legacy name for it. */
-  winProb?: number;
-  seedPool: number;
+  /** Statbotics win probability, 1-99. */
+  winProb: number;
 }
 
 interface Market {
@@ -70,8 +69,8 @@ interface MyBet {
   marketId: Id<"bettingMarkets">;
   optionId: string;
   amount: number;
-  /** Fixed at placement. Absent on bets predating fixed odds. */
-  multiplier?: number;
+  /** Fixed at placement. */
+  multiplier: number;
   payout?: number;
   settled?: boolean;
   placedAt: number;
@@ -178,14 +177,9 @@ function begMessage(outcome: BegOutcome, amount: number, jackpot: boolean): stri
 const MIN_MULTIPLIER = 1.05;
 const MAX_MULTIPLIER = 10;
 
-/** Statbotics win probability for an option, as a percent (1-99). */
-function winProbPct(option: BetOption): number {
-  return option.winProb ?? option.seedPool;
-}
-
 /** Fixed payout multiplier: the reciprocal of the win probability, clamped. */
 function multiplierFor(option: BetOption): number {
-  const pct = winProbPct(option);
+  const pct = option.winProb;
   if (!Number.isFinite(pct) || pct <= 0) return MAX_MULTIPLIER;
   const clamped = Math.min(MAX_MULTIPLIER, Math.max(MIN_MULTIPLIER, 100 / pct));
   return Math.round(clamped * 100) / 100;
@@ -244,7 +238,7 @@ function ProbBar({
   return (
     <div className="space-y-2">
       {options.map((opt) => {
-        const pct = winProbPct(opt);
+        const pct = opt.winProb;
         const isWinner = resolvedOptionId === opt.id;
         const isLoser = resolvedOptionId && resolvedOptionId !== opt.id;
         return (
@@ -310,7 +304,7 @@ function BetPanel({
   // Already bet — show the locked-in stake and odds instead of the form.
   if (myBet) {
     const betOption = market.options.find((o) => o.id === myBet.optionId);
-    const mult = myBet.multiplier ?? (betOption ? multiplierFor(betOption) : 2);
+    const mult = myBet.multiplier;
     const toWin = Math.floor(myBet.amount * mult);
     return (
       <div className="border-t border-border/60 pt-4 mt-4 space-y-2">
@@ -569,7 +563,7 @@ function MarketCard({
                       {multiplierFor(opt).toFixed(2)}x
                     </p>
                     <p className="text-[10px] text-muted-foreground">
-                      {winProbPct(opt).toFixed(0)}% to win &middot; {formatCoins(realBets[opt.id] ?? 0)} wagered
+                      {opt.winProb.toFixed(0)}% to win &middot; {formatCoins(realBets[opt.id] ?? 0)} wagered
                     </p>
                   </>
                 );
@@ -1115,9 +1109,9 @@ function MyBetsTab({ eventKey }: { eventKey: string }) {
             const market = marketMap[bet.marketId];
             const opt = market?.options.find((o) => o.id === bet.optionId);
             const optLabel = opt?.label ?? bet.optionId;
-            // Prefer the multiplier stored on the bet: it is what this bet will
-            // actually be paid, even if the market row were ever re-seeded.
-            const mult = bet.multiplier ?? (opt ? multiplierFor(opt) : 2);
+            // The multiplier stored on the bet is what it will actually pay, even
+            // if the market row were ever re-seeded.
+            const mult = bet.multiplier;
             const toWin = Math.floor(bet.amount * mult);
             return (
               <div key={bet._id} className="rounded-xl bg-card border border-amber-500/20 p-4 flex items-center gap-3">
@@ -1168,9 +1162,7 @@ function MyBetsTab({ eventKey }: { eventKey: string }) {
                   <p className="text-sm font-medium truncate">{market?.title ?? "Unknown Market"}</p>
                   <p className="text-xs text-muted-foreground">
                     Bet on: <span className="text-foreground">{optLabel}</span>
-                    {bet.multiplier !== undefined && (
-                      <> at <span className="font-mono">{bet.multiplier.toFixed(2)}x</span></>
-                    )}
+                    {" "}at <span className="font-mono">{bet.multiplier.toFixed(2)}x</span>
                   </p>
                 </div>
                 <div className="text-right shrink-0">

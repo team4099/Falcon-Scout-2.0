@@ -1,7 +1,7 @@
 // ── Server-side TBA proxy ─────────────────────────────────────────────────────
 //
 // The TBA read key used to live in every scout's browser (localStorage, the
-// userSettings table, the JS bundle via VITE_TBA_KEY) — anyone with DevTools
+// JS bundle via VITE_TBA_KEY) — anyone with DevTools
 // could copy it. It now exists only as the Convex env var TBA_API_KEY, and the
 // client asks this action to make the request on its behalf.
 //

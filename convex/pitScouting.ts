@@ -2,7 +2,7 @@
 import { mutation, query } from "./_generated/server";
 import type { QueryCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
-import { canViewEvent, eventViewerId, requireAdmin } from "./adminAuth";
+import { canViewEvent, requireAdmin } from "./adminAuth";
 
 // -- Pit Scouting Assignments -------------------------------------------------
 // Maps individual TBA team numbers to the scouts assigned to pit-scout them.
@@ -27,18 +27,6 @@ export async function scoutPitTeams(ctx: QueryCtx, eventKey: string, userId: Id<
     .collect();
   return all.filter((t) => t.scoutIds.includes(userId));
 }
-
-/** All TBA team assignments for the current user at this event */
-export const getMyPitScoutingTeam = query({
-  args: { eventKey: v.string() },
-  handler: async (ctx, { eventKey }) => {
-    const userId = await eventViewerId(ctx, eventKey);
-    if (!userId) return null;
-    // Return all teams this user is assigned to (may be more than one)
-    const mine = await scoutPitTeams(ctx, eventKey, userId);
-    return mine.length > 0 ? mine : null;
-  },
-});
 
 /** Upsert the scout list for a single TBA team number.
  *  If no assignment row exists for that team, creates one.

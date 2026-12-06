@@ -1,12 +1,11 @@
 /**
  * The TBA proxy (convex/tba.ts) is the only place the TBA key exists. These
- * cover: who may call it, that it can't be aimed at arbitrary TBA paths, that
- * the key is sent upstream but never returned, and that the legacy per-user
- * key stored in userSettings is no longer readable by clients.
+ * cover: who may call it, that it can't be aimed at arbitrary TBA paths, and
+ * that the key is sent upstream but never returned.
  */
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { api, internal } from "./_generated/api";
+import { api } from "./_generated/api";
 import schema from "./schema";
 
 const modules = import.meta.glob("./**/*.ts");
@@ -20,7 +19,6 @@ async function setup() {
   ]);
   return {
     t,
-    scoutId,
     scout: t.withIdentity({ subject: scoutId, issuer: "test", email: "scout@team4099.com" }),
     guest: t.withIdentity({ subject: guestId, issuer: "test", email: "guest@example.org" }),
   };
@@ -129,31 +127,6 @@ describe("tba.fetchTba", () => {
     // Other endpoints leave the schedule alone.
     await scout.action(api.tba.fetchTba, { path: `/event/${EVENT}/teams` });
     expect(await t.run((ctx) => ctx.db.query("eventMatchSchedules").collect())).toHaveLength(1);
-  });
-});
-
-describe("legacy per-user TBA key", () => {
-  test("getUserSettings never returns a stored tbaApiKey", async () => {
-    const { t, scout, scoutId } = await setup();
-    await t.run((ctx) => ctx.db.insert("userSettings", { userId: scoutId, tbaApiKey: SECRET }));
-    const settings = await scout.query(api.users.getUserSettings, {});
-    expect(settings).not.toBeNull();
-    expect(JSON.stringify(settings)).not.toContain(SECRET);
-    expect(settings).not.toHaveProperty("tbaApiKey");
-  });
-
-  test("setTbaApiKey is a no-op that stores nothing", async () => {
-    const { t, scout } = await setup();
-    await scout.mutation(api.users.setTbaApiKey, { key: SECRET });
-    expect(await t.run((ctx) => ctx.db.query("userSettings").collect())).toEqual([]);
-  });
-
-  test("scrubStoredTbaKeys erases stored keys and reports the count", async () => {
-    const { t, scoutId } = await setup();
-    await t.run((ctx) => ctx.db.insert("userSettings", { userId: scoutId, tbaApiKey: SECRET }));
-    expect(await t.mutation(internal.users.scrubStoredTbaKeys, {})).toBe(1);
-    const rows = await t.run((ctx) => ctx.db.query("userSettings").collect());
-    expect(rows.every((r) => r.tbaApiKey === undefined)).toBe(true);
   });
 });
 

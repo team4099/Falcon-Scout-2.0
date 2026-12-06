@@ -186,26 +186,6 @@ export const setDriveTeamMember = mutation({
 });
 
 /**
- * Full user docs for every currently-deactivated (soft-deleted) user, for
- * the "Deactivated" restore list in Manage Scouts. Deactivated users are
- * filtered out of users.listUsers, so this is the only place their name is
- * still resolvable while they're hidden.
- */
-export const listDeactivatedUsers = query({
-  args: {},
-  handler: async (ctx) => {
-    if (!(await isCurrentUserAdminEligible(ctx))) return [];
-    const rows = await ctx.db.query("deactivatedUsers").collect();
-    const users = await Promise.all(rows.map((r) => ctx.db.get(r.userId)));
-    return rows.map((r, i) => ({
-      userId: r.userId,
-      deactivatedAt: r.deactivatedAt,
-      user: users[i],
-    }));
-  },
-});
-
-/**
  * Soft-delete a user: hides them from Manage Scouts and every scout pool
  * (schedule generation, pit assignment, ...) without touching their account
  * or past submissions. Automatically reversed the next time they sign back

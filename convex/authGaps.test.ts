@@ -12,7 +12,7 @@
  */
 import { convexTest } from "convex-test";
 import { describe, expect, test } from "vitest";
-import { api, internal } from "./_generated/api";
+import { api } from "./_generated/api";
 import schema from "./schema";
 
 const modules = import.meta.glob("./**/*.ts");
@@ -143,10 +143,9 @@ describe("submission and pit-duty auth", () => {
     expect(await t.run(async (ctx) => ctx.db.query("pitDutyCheckIns").collect())).toHaveLength(2);
 
     await as.mutation(api.schedules.unreportPitDuty, { rotationId });
-    expect(await as.query(api.schedules.getMyPitDutyCheckIns, { eventKey: EVENT })).toEqual([]);
+    expect((await as.query(api.eventPack.getEventPack, { eventKey: EVENT }))!.pitCheckIns).toHaveLength(0);
     // The other scout's check-in survives.
-    expect(await asOther.query(api.schedules.getMyPitDutyCheckIns, { eventKey: EVENT }))
-      .toHaveLength(1);
+    expect((await asOther.query(api.eventPack.getEventPack, { eventKey: EVENT }))!.pitCheckIns).toHaveLength(1);
   });
 
   test("pit duty pays once, double-report doesn't stack, and undo claws it back", async () => {
@@ -204,11 +203,6 @@ describe("submission and pit-duty auth", () => {
     await as.mutation(api.schedules.unreportPitDuty, { rotationId });
     const bal = await t.run(async (ctx) => (await ctx.db.query("userBalances").first())?.balance);
     expect(bal).toBe(1000);
-  });
-
-  test("getMyPitDutyCheckIns returns nothing to an anonymous caller", async () => {
-    const t = convexTest(schema, modules);
-    expect(await t.query(api.schedules.getMyPitDutyCheckIns, { eventKey: EVENT })).toEqual([]);
   });
 
   test("getMySubmissions returns nothing to an anonymous caller", async () => {
@@ -374,9 +368,6 @@ describe("the shared picklist is admin-only to edit", () => {
     await expect(asScout.mutation(api.kanban.moveCard, { cardId, columnId: "unsorted", position: 0 })).rejects.toThrow(denied);
     await expect(asScout.mutation(api.kanban.updateCard, { cardId, notes: "hi" })).rejects.toThrow(denied);
     await expect(asScout.mutation(api.kanban.removeCard, { cardId })).rejects.toThrow(denied);
-    await expect(asScout.mutation(api.kanban.addCard, {
-      boardId, columnId: "a", teamNumber: 1, eventKey: EVENT, position: 1,
-    })).rejects.toThrow(denied);
     await expect(asScout.mutation(api.kanban.updateBoardColumns, { boardId, columns: [] })).rejects.toThrow(denied);
     await expect(asScout.mutation(api.kanban.seedTeams, {
       boardId, eventKey: EVENT, columnId: "unsorted", teamNumbers: [1],
@@ -800,43 +791,6 @@ describe("admin coin awards", () => {
 });
 
 describe("removed checklist form type", () => {
-  test("legacy checklist templates are hidden and purged; other forms survive", async () => {
-    const t = convexTest(schema, modules);
-    const { userId, clId, spyId } = await t.run(async (ctx) => {
-      const userId = await ctx.db.insert("users", { name: "Scout", email: "scout@team4099.com" });
-      const clId = await ctx.db.insert("formTemplates", {
-        name: "CL", formType: "checklist", fields: [], isActive: true,
-      });
-      const spyId = await ctx.db.insert("formTemplates", {
-        name: "Spy", formType: "spy", isActive: true,
-        fields: [{ id: "q", type: "radio", label: "Defense?", required: true, options: ["Yes", "No"] }],
-      });
-      await ctx.db.insert("formSubmissions", {
-        templateId: clId, eventKey: EVENT, matchNumber: 3, teamNumber: 0, data: "{}", syncedAt: 1,
-      });
-      await ctx.db.insert("formSubmissions", {
-        templateId: spyId, eventKey: EVENT, matchNumber: 0, teamNumber: 0, data: "{}", syncedAt: 1,
-      });
-      return { userId, clId, spyId };
-    });
-    const as = t.withIdentity({ subject: userId, issuer: "test" });
-
-    // Never surfaced to scouts or the builder, even before the purge runs.
-    expect((await as.query(api.forms.listActiveTemplates, {})).map((x) => x._id)).toEqual([spyId]);
-    expect((await as.query(api.forms.listTemplates, {})).map((x) => x._id)).toEqual([spyId]);
-
-    expect(await t.mutation(internal.forms.purgeLegacyChecklists, {}))
-      .toEqual({ templates: 1, submissions: 1, legacyRows: 0 });
-    await t.run(async (ctx) => {
-      expect(await ctx.db.get(clId)).toBeNull();
-      const left = await ctx.db.query("formSubmissions").collect();
-      expect(left.map((r) => r.templateId)).toEqual([spyId]);
-    });
-    // Idempotent.
-    expect(await t.mutation(internal.forms.purgeLegacyChecklists, {}))
-      .toEqual({ templates: 0, submissions: 0, legacyRows: 0 });
-  });
-
   test("a checklist template can no longer be created", async () => {
     const t = convexTest(schema, modules);
     await expect(

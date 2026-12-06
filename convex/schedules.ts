@@ -383,16 +383,6 @@ export async function scoutPitRotations(ctx: QueryCtx, eventKey: string, userId:
   return all.filter((r) => r.scoutIds.includes(userId));
 }
 
-/** Pit rotations that include the current user */
-export const getMyPitRotations = query({
-  args: { eventKey: v.string() },
-  handler: async (ctx, { eventKey }) => {
-    const userId = await eventViewerId(ctx, eventKey);
-    if (!userId) return [];
-    return await scoutPitRotations(ctx, eventKey, userId);
-  },
-});
-
 /** Create or update a pit rotation (qual range or elims).
  *
  * For qual rotations (startMatch + endMatch present), any match assignments
@@ -478,16 +468,6 @@ export async function scoutPitCheckIns(ctx: QueryCtx, eventKey: string, userId: 
     .collect();
   return rows.map((r) => ({ rotationId: r.rotationId, reportedAt: r.reportedAt }));
 }
-
-/** The signed-in scout's pit-duty check-ins at an event. */
-export const getMyPitDutyCheckIns = query({
-  args: { eventKey: v.string() },
-  handler: async (ctx, { eventKey }) => {
-    const userId = await eventViewerId(ctx, eventKey);
-    if (!userId) return [];
-    return await scoutPitCheckIns(ctx, eventKey, userId);
-  },
-});
 
 /** Report for a pit-duty shift. Idempotent — reporting twice keeps the first
  *  timestamp rather than inserting a second row.

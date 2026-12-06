@@ -135,7 +135,7 @@ export const openMarkets = internalQuery({
       .query("bettingMarkets")
       .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
       .collect())
-      .filter((m) => m.type === "match_winner" && m.status === "open")
+      .filter((m) => m.status === "open")
       .map((m) => ({ id: m._id, title: m.title })),
 });
 
@@ -147,7 +147,7 @@ export const unresolvedMarkets = internalQuery({
       .query("bettingMarkets")
       .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
       .collect())
-      .filter((m) => m.type === "match_winner" && (m.status === "open" || m.status === "locked"))
+      .filter((m) => m.status === "open" || m.status === "locked")
       .map((m) => ({ id: m._id, title: m.title })),
 });
 
@@ -438,7 +438,7 @@ export const applyOdds = internalMutation({
     let updated = 0;
     for (const m of markets) {
       const raw = byTitle.get(m.title);
-      if (raw === undefined || m.type !== "match_winner" || m.status !== "open") continue;
+      if (raw === undefined || m.status !== "open") continue;
       const winRed = Math.max(1, Math.min(99, Math.round(raw)));
       if (m.options[0]?.winProb === winRed) continue;
       const hasBet = await ctx.db.query("bets").withIndex("by_market", (q) => q.eq("marketId", m._id)).first();
@@ -449,8 +449,8 @@ export const applyOdds = internalMutation({
           `Statbotics predicts Red ${winRed}% · Blue ${winBlue}%. ` +
           `Pays ${multiplierFor(winRed).toFixed(2)}x on Red, ${multiplierFor(winBlue).toFixed(2)}x on Blue.`,
         options: [
-          { id: "red",  label: "Red Alliance",  winProb: winRed,  seedPool: winRed  },
-          { id: "blue", label: "Blue Alliance", winProb: winBlue, seedPool: winBlue },
+          { id: "red",  label: "Red Alliance",  winProb: winRed  },
+          { id: "blue", label: "Blue Alliance", winProb: winBlue },
         ],
       });
       updated++;

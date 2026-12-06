@@ -91,7 +91,6 @@ describe("who can open an event", () => {
     await report(NEW, 2);
 
     expect(await guest.query(api.forms.submissionsSince, { eventKey: OLD, since: 0 })).toBeNull();
-    expect(await guest.query(api.forms.getTeamSubmissions, { eventKey: OLD, teamNumber: 4099 })).toEqual([]);
     expect(await guest.query(api.forms.getSubmission, { id })).toBeNull();
     expect(await guest.query(api.schedules.listMatchAssignments, { eventKey: OLD })).toEqual([]);
     expect(await guest.query(api.betting.getLeaderboard, { eventKey: OLD })).toEqual([]);

@@ -96,8 +96,8 @@ describe("mutations that previously discarded the auth result", () => {
       ctx.db.insert("bettingMarkets", {
         eventKey: "2025chcmp", title: "Q1 winner", type: "match_winner",
         options: [
-          { id: "red", label: "Red", seedPool: 50 },
-          { id: "blue", label: "Blue", seedPool: 50 },
+          { id: "red", label: "Red", winProb: 50 },
+          { id: "blue", label: "Blue", winProb: 50 },
         ],
         status: "open", createdAt: Date.now(),
       }),

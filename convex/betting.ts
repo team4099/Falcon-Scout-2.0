@@ -51,20 +51,11 @@ const MIN_MULTIPLIER = 1.05;
 const MAX_MULTIPLIER = 10;
 
 /** Multiplier for a win probability given in percent (1-99). Total return, stake included. */
-export function multiplierFor(winProbPct: number): number {
-  if (!Number.isFinite(winProbPct) || winProbPct <= 0) return MAX_MULTIPLIER;
-  const raw = 100 / winProbPct;
+export function multiplierFor(winProb: number): number {
+  if (!Number.isFinite(winProb) || winProb <= 0) return MAX_MULTIPLIER;
+  const raw = 100 / winProb;
   const clamped = Math.min(MAX_MULTIPLIER, Math.max(MIN_MULTIPLIER, raw));
   return Math.round(clamped * 100) / 100;
-}
-
-/**
- * The win probability an option was created with. `winProb` is the field that
- * means this; `seedPool` is the pre-fixed-odds name that happened to hold the
- * same percentage for match_winner markets.
- */
-export function optionWinProb(option: { winProb?: number; seedPool: number }): number {
-  return option.winProb ?? option.seedPool;
 }
 
 // ── Transaction ledger ───────────────────────────────────────────────────────
@@ -368,13 +359,7 @@ export const beg = mutation({
 
 // ── Markets ───────────────────────────────────────────────────────────────────
 
-/**
- * Match-winner markets for an event, optionally filtered by status.
- *
- * Legacy markets of the ten removed types are filtered out rather than
- * deleted: their rows and bets stay intact for the ledger, they just no longer
- * appear anywhere a scout can bet on them.
- */
+/** Markets for an event, optionally filtered by status. */
 export const listMarkets = query({
   args: {
     eventKey: v.string(),
@@ -387,21 +372,13 @@ export const listMarkets = query({
   },
   handler: async (ctx, { eventKey, status }) => {
     if (!(await canViewEvent(ctx, eventKey))) return [];
-    const all = (await ctx.db
+    const all = await ctx.db
       .query("bettingMarkets")
       .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
-      .collect()
-    ).filter((m) => m.type === "match_winner");
+      .collect();
     if (status) return all.filter((m) => m.status === status);
     return all;
   },
-});
-
-/** Get a single market by ID. */
-export const getMarket = query({
-  args: { marketId: v.id("bettingMarkets") },
-  handler: async (ctx, { marketId }) =>
-    (await canViewMarket(ctx, marketId)) ? ctx.db.get(marketId) : null,
 });
 
 /** Whether the caller may see the event this market belongs to. */
@@ -468,9 +445,7 @@ export const batchCreateMatchWinnerMarkets = mutation({
     // Keyed by title ("Q12 — Match Winner", "SF8M1 — Match Winner"), not
     // matchNumber: every playoff match is match 1 of its set, so matchNumber
     // collided across the bracket and with Q1, silently dropping those markets.
-    const existingByMatch = new Map(
-      existing.filter((m) => m.type === "match_winner").map((m) => [m.title, m])
-    );
+    const existingByMatch = new Map(existing.map((m) => [m.title, m]));
 
     let created = 0;
     let refreshed = 0;
@@ -485,8 +460,8 @@ export const batchCreateMatchWinnerMarkets = mutation({
         `Pays ${multiplierFor(winRed).toFixed(2)}x on Red, ` +
         `${multiplierFor(winBlue).toFixed(2)}x on Blue.`;
       const options = [
-        { id: "red",  label: "Red Alliance",  winProb: winRed,  seedPool: winRed  },
-        { id: "blue", label: "Blue Alliance", winProb: winBlue, seedPool: winBlue },
+        { id: "red",  label: "Red Alliance",  winProb: winRed  },
+        { id: "blue", label: "Blue Alliance", winProb: winBlue },
       ];
 
       const title = `${m.matchLabel} — Match Winner`;
@@ -583,10 +558,6 @@ async function settleMarket(
     .withIndex("by_market", (q) => q.eq("marketId", market._id))
     .collect();
 
-  // Legacy bets placed before fixed odds carry no multiplier. Rather than keep
-  // the whole parimutuel code path alive for them, they settle at even money.
-  const fallbackMultiplier = 2;
-
   let totalPaid = 0;
 
   // Settle each winning bet
@@ -594,7 +565,7 @@ async function settleMarket(
     if (bet.settled) continue; // never pay a bet twice
     const won = bet.optionId === resolvedOptionId;
     const payout = won
-      ? Math.floor(bet.amount * (bet.multiplier ?? fallbackMultiplier))
+      ? Math.floor(bet.amount * bet.multiplier)
       : 0;
     totalPaid += payout;
 
@@ -668,7 +639,7 @@ export const autoResolveMarket = internalMutation({
       .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
       .filter((q) => q.eq(q.field("title"), `${matchLabel} — Match Winner`))
       .first();
-    if (!market || market.type !== "match_winner") return null;
+    if (!market) return null;
     if (market.status === "resolved" || market.status === "cancelled") return null;
     return await settleMarket(ctx, market, winner);
   },
@@ -760,7 +731,7 @@ export const placeBet = mutation({
 
     // Odds are read off the market, so they are whatever the admin's Statbotics
     // seed said at creation. A client cannot propose its own multiplier.
-    const multiplier = multiplierFor(optionWinProb(validOption));
+    const multiplier = multiplierFor(validOption.winProb);
 
     // Get / create balance
     let bal = await ctx.db
@@ -818,18 +789,6 @@ export const listMyBets = query({
       .withIndex("by_user_event", (q) =>
         q.eq("userId", userId).eq("eventKey", eventKey)
       )
-      .collect();
-  },
-});
-
-/** All bets on a specific market (for admins / market detail view). */
-export const listMarketBets = query({
-  args: { marketId: v.id("bettingMarkets") },
-  handler: async (ctx, { marketId }) => {
-    if (!(await canViewMarket(ctx, marketId))) return [];
-    return await ctx.db
-      .query("bets")
-      .withIndex("by_market", (q) => q.eq("marketId", marketId))
       .collect();
   },
 });

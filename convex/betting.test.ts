@@ -29,8 +29,8 @@ async function setup(t: ReturnType<typeof convexTest>, balance = 1000) {
       // Red is the 40% underdog, so it pays 2.5x and Blue pays 1.67x. Keeping
       // them asymmetric is what proves the multiplier is read per option.
       options: [
-        { id: "red", label: "Red", winProb: 40, seedPool: 40 },
-        { id: "blue", label: "Blue", winProb: 60, seedPool: 60 },
+        { id: "red", label: "Red", winProb: 40 },
+        { id: "blue", label: "Blue", winProb: 60 },
       ],
       status: "open", createdAt: Date.now(),
     });
@@ -363,8 +363,8 @@ describe("one bet per match", () => {
         eventKey: EVENT, title: "Q2", type: "match_winner",
         matchNumber: 2,
         options: [
-          { id: "red", label: "Red", winProb: 50, seedPool: 50 },
-          { id: "blue", label: "Blue", winProb: 50, seedPool: 50 },
+          { id: "red", label: "Red", winProb: 50 },
+          { id: "blue", label: "Blue", winProb: 50 },
         ],
         status: "open", createdAt: Date.now(),
       }),
@@ -516,8 +516,8 @@ describe("autoResolveMarket (server-triggered payout)", () => {
       return ctx.db.insert("bettingMarkets", {
         eventKey: EVENT, title: "Q1 — Match Winner", type: "match_winner",
         options: [
-          { id: "red", label: "Red", winProb: 40, seedPool: 40 },
-          { id: "blue", label: "Blue", winProb: 60, seedPool: 60 },
+          { id: "red", label: "Red", winProb: 40 },
+          { id: "blue", label: "Blue", winProb: 60 },
         ],
         status: "open", createdAt: Date.now(),
       });
@@ -557,28 +557,6 @@ describe("autoResolveMarket (server-triggered payout)", () => {
     expect(await t.mutation(internal.betting.autoResolveMarket, {
       eventKey: EVENT, matchLabel: "Q404 — nonexistent", winner: "red",
     })).toBeNull();
-  });
-});
-
-describe("listMarkets", () => {
-  test("hides legacy markets of the removed types", async () => {
-    const t = convexTest(schema, modules);
-    const { as, marketId } = await setup(t);
-
-    await t.run((ctx) =>
-      ctx.db.insert("bettingMarkets", {
-        eventKey: EVENT, title: "Legacy O/U", type: "team_field_numeric",
-        threshold: 5,
-        options: [
-          { id: "over", label: "Over", seedPool: 50 },
-          { id: "under", label: "Under", seedPool: 50 },
-        ],
-        status: "open", createdAt: Date.now(),
-      }),
-    );
-
-    const listed = await as.query(api.betting.listMarkets, { eventKey: EVENT });
-    expect(listed.map((m) => m._id)).toEqual([marketId]);
   });
 });
 

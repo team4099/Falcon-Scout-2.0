@@ -103,12 +103,11 @@ describe("getEventPack", () => {
     });
   });
 
-  test("templates are the active forms, minus checklists and inactive ones", async () => {
+  test("templates are the active forms, minus inactive ones", async () => {
     const { t, scout } = await setup();
     await t.run(async (ctx) => {
       await ctx.db.insert("formTemplates", { name: "Match", fields: [], isActive: true, formType: "default" });
       await ctx.db.insert("formTemplates", { name: "Old match", fields: [], isActive: false, formType: "default" });
-      await ctx.db.insert("formTemplates", { name: "Legacy", fields: [], isActive: true, formType: "checklist" });
       await ctx.db.insert("formTemplates", { name: "Pit", fields: [], isActive: true, formType: "pit" });
     });
     const pack = await scout.query(api.eventPack.getEventPack, { eventKey: EVENT });

@@ -32,7 +32,6 @@ describe("guest access", () => {
     const { guest } = await setup();
     expect(await guest.query(api.guests.myAccess, {})).toEqual({ status: "none" });
     await expect(guest.query(api.users.listUsers, {})).rejects.toThrow(/approved/i);
-    expect(await guest.query(api.users.getUserSettings, {})).toBeNull();
   });
 
   test("team members are never asked to apply", async () => {

@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { internalMutation, mutation, query } from "./_generated/server";
+import { mutation, query } from "./_generated/server";
 import { canViewEvent, eventViewerId, isSignedIn, requireAdmin, requireEventAccess, requireUser } from "./adminAuth";
 import { awardCoins, revokeCoins, DEFAULT_SCOUT_REWARD } from "./betting";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -209,40 +209,6 @@ const fieldValidator = v.object({
 // Form Templates
 // ──────────────────────────────────────────────
 
-/** Legacy "checklist" templates are dead rows — never surface them. */
-export function isLiveTemplate(t: { formType?: string }): boolean {
-  return t.formType !== "checklist";
-}
-
-/**
- * One-shot cleanup for the removed checklist form type: deletes every
- * "checklist" template, the submissions made against them, and the deprecated
- * checklistSubmissions table. Run from the Convex dashboard (Functions →
- * forms:purgeLegacyChecklists) once per deployment. Idempotent.
- */
-export const purgeLegacyChecklists = internalMutation({
-  args: {},
-  handler: async (ctx) => {
-    let templates = 0, submissions = 0, legacyRows = 0;
-    for (const t of await ctx.db.query("formTemplates").collect()) {
-      if (t.formType !== "checklist") continue;
-      const subs = await ctx.db
-        .query("formSubmissions")
-        .filter((q) => q.eq(q.field("templateId"), t._id))
-        .collect();
-      for (const s of subs) await deleteSubmissionRow(ctx, s);
-      submissions += subs.length;
-      await ctx.db.delete(t._id);
-      templates++;
-    }
-    for (const r of await ctx.db.query("checklistSubmissions").collect()) {
-      await ctx.db.delete(r._id);
-      legacyRows++;
-    }
-    return { templates, submissions, legacyRows };
-  },
-});
-
 // ──────────────────────────────────────────────
 // Form history: an event keeps the form it was scouted with
 // ──────────────────────────────────────────────
@@ -300,41 +266,16 @@ export const listTemplates = query({
   args: {},
   handler: async (ctx) => {
     if (!(await isSignedIn(ctx))) return [];
-    return (await ctx.db.query("formTemplates").collect()).filter(isLiveTemplate);
+    return await ctx.db.query("formTemplates").collect();
   },
 });
 
-export const getTemplate = query({
-  args: { id: v.id("formTemplates") },
-  handler: async (ctx, { id }) => {
-    if (!(await isSignedIn(ctx))) return null;
-    return await ctx.db.get(id);
-  },
-});
-
-export const getActiveTemplate = query({
-  args: {},
-  handler: async (ctx) => {
-    if (!(await isSignedIn(ctx))) return null;
-    return (
-      (
-        await ctx.db
-          .query("formTemplates")
-          .filter((q) => q.eq(q.field("isActive"), true))
-          .collect()
-      ).find(isLiveTemplate) ?? null
-    );
-  },
-});
-
-/** The forms scouts fill in now: active, and not a dead legacy type. */
+/** The forms scouts fill in now: the active ones. */
 export async function activeLiveTemplates(ctx: QueryCtx) {
-  return (
-    await ctx.db
-      .query("formTemplates")
-      .filter((q) => q.eq(q.field("isActive"), true))
-      .collect()
-  ).filter(isLiveTemplate);
+  return await ctx.db
+    .query("formTemplates")
+    .filter((q) => q.eq(q.field("isActive"), true))
+    .collect();
 }
 
 export const listActiveTemplates = query({
@@ -411,7 +352,7 @@ export const listEventTemplates = query({
       const best = scoutedWith.get(type);
       if (best === undefined || at > lastReport.get(best)!) scoutedWith.set(type, f._id);
     }
-    return forms.filter(isLiveTemplate).map((f) => {
+    return forms.map((f) => {
       const used = scoutedWith.get(f.formType ?? "default");
       return used === undefined ? f : { ...f, isActive: used === f._id };
     });
@@ -541,7 +482,7 @@ async function syncLinkedFields(
   if (sources.size === 0) return;
   const except = keepCurrentEvent ? undefined : (await currentEventRow(ctx))?.eventKey;
   for (const other of await ctx.db.query("formTemplates").collect()) {
-    if (other._id === id || !isLiveTemplate(other)) continue;
+    if (other._id === id) continue;
     const synced = other.fields.map((f) => {
       const src = sources.get(f.id);
       return src && f.type !== "teamNumber" ? syncedCopy(f, src) : f;
@@ -568,7 +509,7 @@ export const linkField = mutation({
     await requireAdmin(ctx, adminKey);
     const from = await ctx.db.get(fromId);
     const to = await ctx.db.get(toId);
-    if (!from || !to || fromId === toId || !isLiveTemplate(to)) throw new Error("Form not found");
+    if (!from || !to || fromId === toId) throw new Error("Form not found");
     if (to.formType === "spy") throw new Error("Spying forms have no team, so they can't share a field");
     const field = from.fields.find((f) => f.id === fieldId);
     if (!field) throw new Error("Save the form before syncing this field");
@@ -1000,22 +941,6 @@ export const getSubmission = query({
   },
 });
 
-export const getTeamSubmissions = query({
-  args: {
-    eventKey: v.string(),
-    teamNumber: v.number(),
-  },
-  handler: async (ctx, { eventKey, teamNumber }) => {
-    if (!(await canViewEvent(ctx, eventKey))) return [];
-    return await ctx.db
-      .query("formSubmissions")
-      .withIndex("by_event_team", (q) =>
-        q.eq("eventKey", eventKey).eq("teamNumber", teamNumber)
-      )
-      .collect();
-  },
-});
-
 export const deleteSubmission = mutation({
   args: { id: v.id("formSubmissions"), adminKey: v.optional(v.string()) },
   handler: async (ctx, { id, adminKey }) => {
@@ -1148,53 +1073,5 @@ export const getEventTeamRoster = query({
   handler: async (ctx, { eventKey }) => {
     if (!(await canViewEvent(ctx, eventKey))) return null;
     return await eventTeamNumbers(ctx, eventKey);
-  },
-});
-
-// ──────────────────────────────────────────────
-// One-off migration
-// ──────────────────────────────────────────────
-
-/**
- * Backfill `compLevel` on rows written before the column existed.
- *
- * The value is recovered from `data._matchPrefix`, which the online submit path
- * has always embedded in the JSON blob. Rows that synced through the offline
- * queue never stored it (that inconsistency is fixed in ScoutMatchPage), so
- * those are left undefined rather than guessed — an unknown comp level is
- * honest, a wrong one silently corrupts averages.
- *
- * Safe to run repeatedly: rows that already have compLevel are skipped.
- * Returns a tally so you can see how much was recoverable.
- */
-export const backfillCompLevel = mutation({
-  args: { adminKey: v.optional(v.string()) },
-  handler: async (ctx, { adminKey }) => {
-    await requireAdmin(ctx, adminKey);
-
-    const all = await ctx.db.query("formSubmissions").collect();
-    let updated = 0;
-    let unrecoverable = 0;
-    let alreadySet = 0;
-
-    for (const row of all) {
-      if (row.compLevel) { alreadySet++; continue; }
-
-      let prefix: unknown;
-      try {
-        prefix = (JSON.parse(row.data) as Record<string, unknown>)._matchPrefix;
-      } catch {
-        prefix = undefined;
-      }
-
-      if (prefix === "qm" || prefix === "elim") {
-        await ctx.db.patch(row._id, { compLevel: prefix });
-        updated++;
-      } else {
-        unrecoverable++;
-      }
-    }
-
-    return { total: all.length, updated, alreadySet, unrecoverable };
   },
 });

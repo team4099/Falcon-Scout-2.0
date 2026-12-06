@@ -24,11 +24,8 @@ const templateFormat = {
   // "super"   = note scout (shown as "Note Scout"; value kept from the old name)
   // "pit"     = pit scouting (all field types, team# pinned, no match number)
   // "spy"     = spying (unassigned, no team# required, tagged with a playoff alliance)
-  // "checklist" is legacy: the form type was removed and nothing can create
-  // one. Kept only so old rows still validate until forms.purgeLegacyChecklists
-  // has been run on every deployment, after which it can be dropped.
   // optional for backwards compat with existing records
-  formType: v.optional(v.union(v.literal("default"), v.literal("super"), v.literal("pit"), v.literal("spy"), v.literal("checklist"))),
+  formType: v.optional(v.union(v.literal("default"), v.literal("super"), v.literal("pit"), v.literal("spy"))),
   fields: v.array(v.object({
     id: v.string(),
     type: fieldTypeValidator,
@@ -102,8 +99,7 @@ export default defineSchema({
     eventKey: v.string(),
     matchNumber: v.number(),
     // Qualification vs elimination. Optional because rows written before this
-    // field existed have no value — backfillCompLevel recovers what it can from
-    // data._matchPrefix. Treat undefined as "unknown", not as "qm".
+    // field existed have no value. Treat undefined as "unknown", not as "qm".
     compLevel: v.optional(v.union(v.literal("qm"), v.literal("elim"))),
     teamNumber: v.number(),
     scoutId: v.optional(v.id("users")),
@@ -146,23 +142,6 @@ export default defineSchema({
   })
     .index("by_scout_event", ["scoutId", "eventKey"])
     .index("by_event_team", ["eventKey", "teamNumber"]),
-
-  // DEPRECATED — checklists were removed. Nothing writes here. Kept because
-  // `convex deploy` rejects a schema that omits a populated table; drop it once
-  // forms.purgeLegacyChecklists has emptied it on every deployment.
-  checklistSubmissions: defineTable({
-    templateId: v.id("formTemplates"),
-    eventKey: v.string(),
-    matchNumber: v.number(),          // the match this checklist is for
-    assignedScoutId: v.id("users"),   // pit scout assigned to fill it out
-    completedById: v.optional(v.id("users")),
-    data: v.string(),                 // JSON stringified response map
-    completedAt: v.optional(v.number()),
-    offlineId: v.optional(v.string()), // idempotency key
-  })
-    .index("by_event_match", ["eventKey", "matchNumber"])
-    .index("by_assigned_event", ["assignedScoutId", "eventKey"])
-    .index("by_offline_id", ["offlineId"]),
 
   // Kanban boards
   kanbanBoards: defineTable({
@@ -291,15 +270,6 @@ export default defineSchema({
     .index("by_scout_rotation", ["scoutId", "rotationId"])
     .index("by_event_rotation", ["eventKey", "rotationId"]),
 
-  // Per-user settings — synced across devices
-  userSettings: defineTable({
-    userId:    v.id("users"),
-    // DEPRECATED: the TBA key is now the server env var TBA_API_KEY. Field kept
-    // optional so old rows still validate; never returned to clients and erased
-    // by users:scrubStoredTbaKeys.
-    tbaApiKey: v.optional(v.string()),
-  }).index("by_user", ["userId"]),
-
   // Scout self-reported scheduling preferences (shown when no schedule assigned)
   scoutPreferences: defineTable({
     scoutId:             v.id("users"),
@@ -337,59 +307,17 @@ export default defineSchema({
     eventKey:    v.string(),
     title:       v.string(),
     description: v.optional(v.string()),
-    // Market category. FalconBet was simplified (2026-09-24) to a single type:
-    // match_winner. The other ten literals are LEGACY ONLY — nothing creates
-    // them, listMarkets filters them out of the UI, and they stay in this union
-    // because `convex deploy` rejects a schema that existing rows violate.
-    // Delete them only after clearing those rows via the Convex dashboard.
-    type: v.union(
-      v.literal("match_winner"),       // red or blue alliance wins
-      v.literal("alliance_score_ou"),  // alliance score over/under threshold
-      v.literal("point_differential"), // |red - blue| over/under
-      v.literal("team_field_bool"),    // checkbox field → yes/no for team+match
-      v.literal("team_field_numeric"), // number/counter field → over/under for team+match
-      v.literal("team_field_select"),  // select field → equals a specific value
-      v.literal("multi_match_numeric"), // combined numeric stat O/U across N matches
-      v.literal("multi_match_count"),   // count of boolean condition met across N matches (O/U)
-      v.literal("team_top_rank"),       // will team finish quals ranked in the top N?
-      v.literal("alliance_selection"),  // will team get picked for an alliance in eliminations?
-      v.literal("elimination_advance"), // will team's alliance reach a given playoff stage?
-    ),
+    // Only match_winner is created (red or blue alliance wins).
+    type: v.literal("match_winner"),
     // Match context
     matchNumber:  v.optional(v.number()),
-    matchNumbers: v.optional(v.array(v.number())), // multi-match markets
-    teamNumber:   v.optional(v.number()),
-    alliance:     v.optional(v.union(v.literal("red"), v.literal("blue"))),
-    // Scouting-field context (for team_field_* and multi_match_*)
-    templateId: v.optional(v.id("formTemplates")),
-    fieldId:    v.optional(v.string()),
-    fieldLabel: v.optional(v.string()),
-    // Threshold for over/under markets
-    threshold:   v.optional(v.number()),
-    // Target value for select markets
-    targetValue: v.optional(v.string()),
-    // Minimum occurrences for multi_match_count (e.g. "at least 3 of 5 matches")
-    minCount: v.optional(v.number()),
-    // Who the bet targets
-    targetScope: v.optional(v.union(
-      v.literal("team"),      // specific team number
-      v.literal("alliance"),  // red or blue alliance in each match
-      v.literal("match"),     // anyone in the match (no team/alliance filter)
-    )),
-    // Outcome options. For match_winner (the only type created now) there are
-    // exactly two: "red" and "blue".
+    // Outcome options: exactly two, "red" and "blue".
     options: v.array(v.object({
-      id:       v.string(),   // "red" | "blue" (legacy rows: over/under/yes/no/select value)
+      id:       v.string(),   // "red" | "blue"
       label:    v.string(),
-      // Statbotics-derived win probability, 1-99, summing to 100 across options.
+      // Statbotics win probability, 1-99, summing to 100 across options.
       // This is what fixes the payout multiplier (100 / winProb) at bet time.
-      // Optional only because legacy rows predate it — they carry the same
-      // number in seedPool, which is why placeBet falls back to it.
-      winProb:  v.optional(v.number()),
-      // DEPRECATED. Was the house seed pool for the old parimutuel payout.
-      // For match_winner it always held the win-probability percentage, so it
-      // doubles as the winProb fallback. Do not read it for anything else.
-      seedPool: v.number(),
+      winProb:  v.number(),
     })),
     // Lifecycle
     status: v.union(
@@ -429,10 +357,8 @@ export default defineSchema({
     amount:   v.number(),
     eventKey: v.string(),
     placedAt: v.number(),
-    // Payout multiplier locked in at placement from the market's Statbotics
-    // win probability, so later bets never move what this bet pays. Optional
-    // because rows predate fixed odds; resolveMarket documents the fallback.
-    multiplier: v.optional(v.number()),
+    // Payout multiplier, fixed at placement from the market's win probability.
+    multiplier: v.number(),
     payout:   v.optional(v.number()),  // set on resolution
     settled:  v.optional(v.boolean()),
   })
@@ -459,39 +385,6 @@ export default defineSchema({
     // Begs attempted inside the cooldown since the last paid one (3rd+ gets robbed).
     begStrikes:     v.optional(v.number()),
     totalPenalties: v.optional(v.number()), // coins lost for skipping markets
-  })
-    .index("by_user_event", ["userId", "eventKey"]),
-
-  // DEPRECATED — the casino minigames (Slot, Plinko, Chicken Cross, Mines)
-  // and the odds-manipulation "retention" system built on top of them were
-  // removed (2026-09-14): nothing writes to either table any more. Kept, not
-  // dropped, because rows written before removal still exist and `convex
-  // deploy` rejects a schema that omits a populated table. Do not delete
-  // these definitions again without first clearing the historical rows via
-  // the Convex dashboard — that's what broke deploy three pushes in a row.
-  casinoGames: defineTable({
-    userId:    v.id("users"),
-    eventKey:  v.string(),
-    game:      v.union(v.literal("crossy"), v.literal("mines")),
-    betAmount: v.number(),
-    multiplier: v.number(),
-    mineCount:     v.optional(v.number()),
-    minePositions: v.optional(v.array(v.number())),
-    revealed:      v.optional(v.array(v.number())),
-    difficulty: v.optional(v.string()),
-    rowsCleared: v.optional(v.number()),
-    startedAt: v.number(),
-  })
-    .index("by_user_event_game", ["userId", "eventKey", "game"]),
-
-  retentionProfiles: defineTable({
-    userId:              v.id("users"),
-    eventKey:            v.string(),
-    abandonHistory:      v.array(v.number()),
-    threshold:           v.number(),
-    sessionStartBalance: v.number(),
-    sessionStartTime:    v.number(),
-    updatedAt:           v.number(),
   })
     .index("by_user_event", ["userId", "eventKey"]),
 

@@ -31,8 +31,8 @@ async function setup() {
         eventKey: EVENT, title: `${title} — Match Winner`, description: "", type: "match_winner",
         matchNumber: n,
         options: [
-          { id: "red", label: "Red", winProb: 50, seedPool: 50 },
-          { id: "blue", label: "Blue", winProb: 50, seedPool: 50 },
+          { id: "red", label: "Red", winProb: 50 },
+          { id: "blue", label: "Blue", winProb: 50 },
         ],
         status: "open", createdAt: Date.now(), createdBy: userId,
       });

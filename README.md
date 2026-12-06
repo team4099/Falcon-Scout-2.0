@@ -39,11 +39,8 @@ npx convex env set TBA_API_KEY <key>            # dev deployment
 npx convex env set TBA_API_KEY <key> --prod     # production
 ```
 
-Without it, TBA views stay empty. **Rollout note:** after deploying, run
-`users:scrubStoredTbaKeys` once per deployment (Convex dashboard → Functions)
-to erase keys older builds stored per user, and rotate any key that was
-previously pasted into Settings — it was visible to every signed-in scout.
-Cached clients that haven't updated keep working from their local cache.
+Without it, TBA views stay empty. Rotate any key that was ever pasted into
+Settings: older builds showed it to every signed-in scout.
 
 ---
 
@@ -83,43 +80,13 @@ Two vitest projects:
 
 ## Authorization model
 
-There are two levels, both enforced **on the server** in `convex/adminAuth.ts`:
+Enforced **on the server** in `convex/adminAuth.ts`; hiding a button is never the gate.
 
-- `requireUser` — signed in. Used for anything a scout does: submitting forms,
-  syncing their offline queue, moving picklist cards.
-- `requireAdmin` — signed in **and** presented the shared admin key. Used for
-  destructive or team-wide operations: setting the event, editing form
-  templates, deleting submissions, publishing schedules, resolving betting
-  markets.
+- `requireUser` — signed in with a `@team4099.com` Google account, or as a guest an admin approved. Used for scout work: submitting forms, syncing the offline queue.
+- `requireEventAccess` / `canViewEvent` — per-event data. Guests only reach events whose roster they are on.
+- `requireAdmin` — one of the permanent admins (`ADMIN_EMAILS`), or someone holding a time-limited grant from one (12 hours by default). Used for destructive or team-wide operations: setting the event, editing form templates, deleting submissions, publishing schedules, resolving betting markets.
 
-The admin credential is a single password the team shares. The client stores its
-SHA-256 hash and sends that hash as `adminKey`; the plaintext never leaves the
-browser. The server compares it against the hash in the `adminConfig` table,
-which is seeded from the `ADMIN_PASSWORD_HASH` environment variable on first use.
-
-Admin Mode in Settings is a UI convenience only. Turning it on by editing
-`localStorage` shows the admin menu items and nothing more — every privileged
-call is still rejected by the backend.
-
-### Setting the admin password
-
-Compute the hash and set it in the Convex dashboard (Settings → Environment
-Variables), or:
-
-```bash
-node -e "crypto.subtle.digest('SHA-256', new TextEncoder().encode(process.argv[1])).then(b=>console.log(Buffer.from(b).toString('hex')))" 'your-team-password'
-```
-
-```bash
-npx convex env set ADMIN_PASSWORD_HASH <hash>
-```
-
-If it is never set, the credential falls back to the hash of `passw0rd` — the
-value that was hardcoded in the client for the life of the app, and therefore
-public. **Settings shows a red warning while that fallback is in use.**
-
-Changing the password from Settings → Change Admin Password updates the
-`adminConfig` row for the whole team, and takes effect immediately.
+There is no shared admin password. Admin Mode in Settings is a UI convenience only: turning it on by editing `localStorage` shows the admin menu items, and every privileged call is still rejected by the backend.
 
 ---
 
@@ -144,8 +111,8 @@ The workflow fails before building if either `VITE_*` secret is missing, rather
 than shipping a bundle that cannot reach a backend.
 
 Convex-side environment variables (set in the Convex dashboard, not GitHub):
-`ADMIN_PASSWORD_HASH`, `AUTH_GOOGLE_ID`, `AUTH_GOOGLE_SECRET`, `TBA_API_KEY`,
-plus `SITE_URL`/`JWT_PRIVATE_KEY`/`JWKS` from `npx @convex-dev/auth --prod`.
+`AUTH_GOOGLE_ID`, `AUTH_GOOGLE_SECRET`, `TBA_API_KEY`, plus
+`SITE_URL`/`JWT_PRIVATE_KEY`/`JWKS` from `npx @convex-dev/auth --prod`.
 Never set `ALLOW_DEV_LOGIN` on production.
 
 ### Usage monitoring
@@ -174,36 +141,16 @@ from an empty database. Do the cutover only after the audit fixes in
 Installed PWAs keep the old URL until they load the new bundle — have every
 scout open the app on venue Wi-Fi before the first match.
 
-### First deploy of the authorization changes
+Do steps 1–2 before the next push to `main`: this build's schema rejects legacy rows, so deploying it to the old production fails schema validation and the whole deploy stops there.
 
-Do these once, in order:
-
-1. **Set `ADMIN_PASSWORD_HASH`** on the production deployment (see above).
-   Do this *before* deploying, so the default is never live.
-2. **Deploy.** The schema adds `compLevel` to `formSubmissions`, `lastBegAt` to
-   `userBalances`, and the `adminConfig` table. All new fields are optional, so
-   existing rows validate as-is and no downtime is expected.
-3. **Backfill comp levels** once the deploy is green:
-
-   ```bash
-   npx convex run forms:backfillCompLevel '{"adminKey":"<your hash>"}' --prod
-   ```
-
-   It returns a tally. Rows written by the online path are recovered from
-   `data._matchPrefix`; rows that synced through the old offline queue never
-   stored it and are left unset rather than guessed. Safe to re-run.
-4. **Make everyone update the app.** Two changes are not backward compatible
-   with a cached older client:
-   - QR codes are now **v2** and carry the form id. The scanner rejects v1
-     codes with a message telling the scout to regenerate them. Any code
-     generated but not yet scanned before the update must be re-shown.
-   - Older clients do not send `adminKey`, so admin actions from them fail
-     until they reload.
-
-   The app prompts to update when a new version is available; make sure every
-   device takes it **before** an event, not during one.
+QR codes are **v2** and carry the form id. The scanner rejects v1 codes, so any code generated on an old build must be re-shown after the device updates.
 
 ---
+
+### Rollout: fresh-schema cleanup (2026-12-05)
+
+- **Not backward compatible with an existing database.** Checklist templates, betting markets of removed types or with `seedPool` odds, and bets without a `multiplier` fail schema validation. Deploy to an empty deployment, or delete those rows first.
+- Functions the current app never calls were removed. Only older cached builds could call them.
 
 ### Rollout: submissions delta-sync (2026-11-27)
 
@@ -224,11 +171,6 @@ Do these once, in order:
   render blank, so a *required* multiple-choice field blocks submit). Don't
   activate a Spying form or add a required Multiple Choice field mid-event
   until devices have reloaded.
-- **After deploying**, run `forms:purgeLegacyChecklists` once per deployment
-  (Convex dashboard → Functions → forms → purgeLegacyChecklists → Run). It
-  deletes checklist templates, their submissions and the old
-  `checklistSubmissions` rows. Afterwards the `"checklist"` literal and that
-  table can be dropped from `convex/schema.ts`.
 
 ### Rollout: coin-farming fixes (2026-10-06)
 
