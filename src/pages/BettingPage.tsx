@@ -194,7 +194,7 @@ const STATUS_CONFIG: Record<MarketStatus, { label: string; color: string; icon: 
   open:      { label: "Open",     color: "text-yellow-400 bg-yellow-400/10 border-yellow-400/30", icon: Zap },
   locked:    { label: "Locked",   color: "text-amber-400 bg-amber-400/10 border-amber-400/30",    icon: Lock },
   resolved:  { label: "Resolved", color: "text-amber-300/70 bg-amber-300/10 border-amber-300/30", icon: CheckCircle2 },
-  cancelled: { label: "Cancelled", color: "text-muted-foreground bg-muted/40 border-border/30",   icon: XCircle },
+  cancelled: { label: "Refunded",  color: "text-muted-foreground bg-muted/40 border-border/30",   icon: XCircle },
 };
 
 
@@ -455,6 +455,7 @@ function MarketCard({
   const resolveMarket = useAdminMutation(api.betting.resolveMarket);
   const lockMarket = useAdminMutation(api.betting.lockMarket);
   const unlockMarket = useAdminMutation(api.betting.unlockMarket);
+  const refundMarket = useAdminMutation(api.betting.cancelMarket);
 
   const sc = STATUS_CONFIG[market.status];
   const StatusIcon = sc.icon;
@@ -472,14 +473,24 @@ function MarketCard({
     }
   };
 
-  if (market.status === "cancelled") return null;
+  const handleRefund = async () => {
+    if (!window.confirm(
+      `Refund every bet on ${market.title}? All stakes are returned and the match is closed. This can't be undone.`
+    )) return;
+    try {
+      const { refundedBets } = await refundMarket({ marketId: market._id });
+      toast.success(`Refunded ${refundedBets} bet${refundedBets === 1 ? "" : "s"}.`);
+    } catch (e: unknown) {
+      toast.error((e as Error).message ?? "Refund failed");
+    }
+  };
 
   const myOption = myBet ? market.options.find((o) => o.id === myBet.optionId) : undefined;
 
   return (
     <>
       <div className={`rounded-2xl border bg-card transition-all duration-200 overflow-hidden ${
-        market.status === "resolved" ? "border-border/50 opacity-80" :
+        market.status === "resolved" || market.status === "cancelled" ? "border-border/50 opacity-80" :
         myBet ? "border-amber-400/40" :
         "border-border hover:border-primary/30 hover:shadow-lg hover:shadow-primary/5"
       }`}>
@@ -610,8 +621,15 @@ function MarketCard({
               </div>
             )}
 
-            {/* Admin controls */}
-            {isAdmin && market.status !== "resolved" && (
+            {/* Refunded: every stake went back, so there is nothing left to bet on or settle. */}
+            {market.status === "cancelled" && (
+              <p className="text-xs text-muted-foreground text-center py-2">
+                Match refunded — all stakes returned.
+              </p>
+            )}
+
+            {/* Admin controls: only while the market is still live (open or locked) */}
+            {isAdmin && (market.status === "open" || market.status === "locked") && (
               <div className="flex gap-2 flex-wrap border-t border-border/40 pt-3">
                 {market.status === "open" ? (
                   <Button size="sm" variant="outline" className="h-7 text-xs border-amber-400/40 text-amber-400 hover:bg-amber-400/10"
@@ -627,6 +645,10 @@ function MarketCard({
                 <Button size="sm" className="h-7 text-xs bg-yellow-400 hover:bg-yellow-500 text-black border-0"
                   onClick={() => setResolveOpen(true)}>
                   <CheckCircle2 className="h-3 w-3 mr-1" /> Resolve
+                </Button>
+                <Button size="sm" variant="outline" className="h-7 text-xs border-red-500/40 text-red-500 hover:bg-red-500/10"
+                  onClick={handleRefund}>
+                  <RefreshCw className="h-3 w-3 mr-1" /> Refund
                 </Button>
               </div>
             )}
@@ -1022,12 +1044,16 @@ function MyBetsTab({ eventKey }: { eventKey: string }) {
     }
   }
 
+  // A refunded bet was never won or lost, so it stays out of every money figure.
+  // Read off the market, not payout === amount: a 1.05x win on 10 coins also pays 10.
+  const isRefunded = (bet: { marketId: string }) => marketMap[bet.marketId]?.status === "cancelled";
   const pendingBets = myBets.filter((b) => !b.settled);
   const settledBets = myBets.filter((b) => b.settled);
-  const totalWagered = myBets.reduce((s, b) => s + b.amount, 0);
-  const totalPayout = settledBets.reduce((s, b) => s + (b.payout ?? 0), 0);
-  const wonBets = settledBets.filter((b) => (b.payout ?? 0) > 0).length;
-  const winRate = settledBets.length > 0 ? Math.round((wonBets / settledBets.length) * 100) : null;
+  const decidedBets = settledBets.filter((b) => !isRefunded(b));
+  const totalWagered = myBets.filter((b) => !isRefunded(b)).reduce((s, b) => s + b.amount, 0);
+  const totalPayout = decidedBets.reduce((s, b) => s + (b.payout ?? 0), 0);
+  const wonBets = decidedBets.filter((b) => (b.payout ?? 0) > 0).length;
+  const winRate = decidedBets.length > 0 ? Math.round((wonBets / decidedBets.length) * 100) : null;
 
   return (
     <div className="space-y-6">
@@ -1150,6 +1176,25 @@ function MyBetsTab({ eventKey }: { eventKey: string }) {
           {settledBets.map((bet) => {
             const market = marketMap[bet.marketId];
             const optLabel = market?.options.find((o) => o.id === bet.optionId)?.label ?? bet.optionId;
+            if (isRefunded(bet)) {
+              return (
+                <div key={bet._id} className="rounded-xl bg-card border border-border p-4 flex items-center gap-3">
+                  <div className="h-8 w-8 rounded-lg bg-muted/60 flex items-center justify-center shrink-0">
+                    <RefreshCw className="h-4 w-4 text-muted-foreground" />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm font-medium truncate">{market?.title ?? "Unknown Market"}</p>
+                    <p className="text-xs text-muted-foreground">
+                      Bet on: <span className="text-foreground">{optLabel}</span>
+                    </p>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <p className="text-sm font-semibold text-muted-foreground">Refunded</p>
+                    <p className="text-[10px] text-muted-foreground font-mono">{bet.amount} coins returned</p>
+                  </div>
+                </div>
+              );
+            }
             const payout = bet.payout ?? 0;
             const won = payout > 0;
             const profit = payout - bet.amount;

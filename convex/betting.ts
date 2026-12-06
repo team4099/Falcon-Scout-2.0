@@ -646,6 +646,50 @@ export const autoResolveMarket = internalMutation({
 });
 
 /**
+ * Shared by the admin `cancelMarket` and the tie auto-refund (`bettingSync.ts`),
+ * so both leave the same books. Returns the bets refunded by this call: a bet
+ * already settled is skipped, so running it again pays nothing.
+ */
+async function refundMarket(
+  ctx: MutationCtx,
+  market: Doc<"bettingMarkets">,
+  note: string,
+): Promise<{ refundedBets: number }> {
+  const allBets = await ctx.db
+    .query("bets")
+    .withIndex("by_market", (q) => q.eq("marketId", market._id))
+    .collect();
+
+  let refundedBets = 0;
+  for (const bet of allBets) {
+    if (bet.settled) continue; // never refund a bet twice
+    const bal = await ctx.db
+      .query("userBalances")
+      .withIndex("by_user_event", (q) =>
+        q.eq("userId", bet.userId).eq("eventKey", bet.eventKey)
+      )
+      .first();
+    if (bal) {
+      const balanceAfter = bal.balance + bet.amount;
+      // A refunded stake isn't a bet, so it leaves totalBet (and the leaderboard ROI).
+      await ctx.db.patch(bal._id, {
+        balance: balanceAfter,
+        totalBet: Math.max(0, bal.totalBet - bet.amount),
+      });
+      await logTransaction(
+        ctx, bet.userId, bet.eventKey, "bet_refunded", bet.amount, balanceAfter,
+        note, market._id,
+      );
+    }
+    await ctx.db.patch(bet._id, { payout: bet.amount, settled: true });
+    refundedBets++;
+  }
+
+  await ctx.db.patch(market._id, { status: "cancelled" });
+  return { refundedBets };
+}
+
+/**
  * Cancel a market and refund all bets.
  */
 export const cancelMarket = mutation({
@@ -660,31 +704,27 @@ export const cancelMarket = mutation({
     if (market.status === "resolved") throw new Error("Market already resolved");
     if (market.status === "cancelled") throw new Error("Market already cancelled");
 
-    const allBets = await ctx.db
-      .query("bets")
-      .withIndex("by_market", (q) => q.eq("marketId", marketId))
-      .collect();
+    return await refundMarket(ctx, market, market.title);
+  },
+});
 
-    for (const bet of allBets) {
-      const bal = await ctx.db
-        .query("userBalances")
-        .withIndex("by_user_event", (q) =>
-          q.eq("userId", bet.userId).eq("eventKey", bet.eventKey)
-        )
-        .first();
-      if (bal) {
-        const balanceAfter = bal.balance + bet.amount;
-        await ctx.db.patch(bal._id, { balance: balanceAfter });
-        await logTransaction(
-          ctx, bet.userId, bet.eventKey, "bet_refunded", bet.amount, balanceAfter,
-          market.title, marketId,
-        );
-      }
-      await ctx.db.patch(bet._id, { payout: bet.amount, settled: true });
-    }
-
-    await ctx.db.patch(marketId, { status: "cancelled" });
-    return { refundedBets: allBets.length };
+/**
+ * Server-triggered refund for a tied match (`bettingSync.ts`). A tie has no
+ * winner to pay, so every stake goes back. Looked up by title, like
+ * autoResolveMarket. Returns null when there is no such market or it is
+ * already closed, so a repeat call does nothing.
+ */
+export const autoRefundMarket = internalMutation({
+  args: { eventKey: v.string(), matchLabel: v.string() },
+  handler: async (ctx, { eventKey, matchLabel }) => {
+    const market = await ctx.db
+      .query("bettingMarkets")
+      .withIndex("by_event", (q) => q.eq("eventKey", eventKey))
+      .filter((q) => q.eq(q.field("title"), `${matchLabel} — Match Winner`))
+      .first();
+    if (!market) return null;
+    if (market.status === "resolved" || market.status === "cancelled") return null;
+    return await refundMarket(ctx, market, `${market.title} (tie)`);
   },
 });
 

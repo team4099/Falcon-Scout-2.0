@@ -94,6 +94,20 @@ describe("cancelMarket", () => {
     await expect(as.mutation(api.betting.lockMarket, { marketId })).rejects.toThrow(/open market/i);
     expect(await bal()).toBe(afterResolve);
   });
+
+  test("refunding takes the stakes back out of totalBet and reports the count", async () => {
+    const t = convexTest(schema, modules);
+    const { userId, as, marketId } = await setup(t, 1000);
+    await as.mutation(api.betting.placeBet, { marketId, optionId: "red", amount: 300 });
+    const totalBet = () => t.run(async (ctx) =>
+      (await ctx.db.query("userBalances")
+        .withIndex("by_user_event", (q) => q.eq("userId", userId).eq("eventKey", EVENT))
+        .first())!.totalBet);
+    expect(await totalBet()).toBe(300);
+
+    expect(await as.mutation(api.betting.cancelMarket, { marketId })).toEqual({ refundedBets: 1 });
+    expect(await totalBet()).toBe(0);
+  });
 });
 
 describe("placeBet", () => {
@@ -503,28 +517,27 @@ describe("batchCreateMatchWinnerMarkets", () => {
   });
 });
 
-describe("autoResolveMarket (server-triggered payout)", () => {
-  // autoResolveMarket looks a market up by title ("<label> — Match Winner"), the
-  // shape batchCreateMatchWinnerMarkets writes — not the bare "Q1" the shared
-  // setup() fixture above uses for its own unrelated tests, so this builds its
-  // own market rather than reusing that fixture.
-  async function marketFixture(t: ReturnType<typeof convexTest>) {
-    const userId = await t.run((ctx) => ctx.db.insert("users", { name: "Bettor" }));
-    const as = t.withIdentity({ subject: userId, issuer: "test", email: "czhao@team4099.com" });
-    const marketId = await t.run(async (ctx) => {
-      await ctx.db.insert("userBalances", { userId, eventKey: EVENT, balance: 1000, totalWon: 0, totalLost: 0, totalBet: 0, totalBegs: 0 });
-      return ctx.db.insert("bettingMarkets", {
-        eventKey: EVENT, title: "Q1 — Match Winner", type: "match_winner",
-        options: [
-          { id: "red", label: "Red", winProb: 40 },
-          { id: "blue", label: "Blue", winProb: 60 },
-        ],
-        status: "open", createdAt: Date.now(),
-      });
+// The auto-resolve and auto-refund paths look a market up by title ("<label> —
+// Match Winner"), the shape batchCreateMatchWinnerMarkets writes. The shared
+// setup() fixture uses a bare "Q1", so these build their own market.
+async function marketFixture(t: ReturnType<typeof convexTest>) {
+  const userId = await t.run((ctx) => ctx.db.insert("users", { name: "Bettor" }));
+  const as = t.withIdentity({ subject: userId, issuer: "test", email: "czhao@team4099.com" });
+  const marketId = await t.run(async (ctx) => {
+    await ctx.db.insert("userBalances", { userId, eventKey: EVENT, balance: 1000, totalWon: 0, totalLost: 0, totalBet: 0, totalBegs: 0 });
+    return ctx.db.insert("bettingMarkets", {
+      eventKey: EVENT, title: "Q1 — Match Winner", type: "match_winner",
+      options: [
+        { id: "red", label: "Red", winProb: 40 },
+        { id: "blue", label: "Blue", winProb: 60 },
+      ],
+      status: "open", createdAt: Date.now(),
     });
-    return { userId, as, marketId };
-  }
+  });
+  return { userId, as, marketId };
+}
 
+describe("autoResolveMarket (server-triggered payout)", () => {
   test("resolves and pays out exactly like the admin resolveMarket path", async () => {
     const t = convexTest(schema, modules);
     const { as, marketId } = await marketFixture(t);
@@ -557,6 +570,42 @@ describe("autoResolveMarket (server-triggered payout)", () => {
     expect(await t.mutation(internal.betting.autoResolveMarket, {
       eventKey: EVENT, matchLabel: "Q404 — nonexistent", winner: "red",
     })).toBeNull();
+  });
+});
+
+describe("autoRefundMarket (tie refund)", () => {
+  const balanceOf = (t: ReturnType<typeof convexTest>, userId: string) =>
+    t.run(async (ctx) =>
+      (await ctx.db.query("userBalances")
+        .withIndex("by_user_event", (q) => q.eq("userId", userId as never).eq("eventKey", EVENT))
+        .first())!);
+
+  test("refunds the stake in full, and a second call does nothing", async () => {
+    const t = convexTest(schema, modules);
+    const { userId, as, marketId } = await marketFixture(t);
+    await as.mutation(api.betting.placeBet, { marketId, optionId: "red", amount: 100 });
+    await t.run((ctx) => ctx.db.patch(marketId, { status: "locked" }));
+
+    expect(await t.mutation(internal.betting.autoRefundMarket, { eventKey: EVENT, matchLabel: "Q1" }))
+      .toEqual({ refundedBets: 1 });
+    expect(await balanceOf(t, userId)).toMatchObject({ balance: 1000, totalBet: 0 });
+    expect((await t.run((ctx) => ctx.db.get(marketId)))!.status).toBe("cancelled");
+
+    expect(await t.mutation(internal.betting.autoRefundMarket, { eventKey: EVENT, matchLabel: "Q1" })).toBeNull();
+    expect(await balanceOf(t, userId)).toMatchObject({ balance: 1000 });
+  });
+
+  test("does nothing on a market that is already resolved", async () => {
+    const t = convexTest(schema, modules);
+    const { userId, as, marketId } = await marketFixture(t);
+    await as.mutation(api.betting.placeBet, { marketId, optionId: "red", amount: 100 });
+    await t.mutation(internal.betting.autoResolveMarket, { eventKey: EVENT, matchLabel: "Q1", winner: "red" });
+    const paid = (await balanceOf(t, userId)).balance;
+    expect(paid).toBe(1150); // 900 after the stake, + 250 at 2.5x
+
+    expect(await t.mutation(internal.betting.autoRefundMarket, { eventKey: EVENT, matchLabel: "Q1" })).toBeNull();
+    expect((await balanceOf(t, userId)).balance).toBe(paid);
+    expect((await t.run((ctx) => ctx.db.get(marketId)))!.status).toBe("resolved");
   });
 });
 

@@ -7,7 +7,7 @@ import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "./_generated/api";
 import schema from "./schema";
-import { matchWinner, nextWakeMs, shouldLock, tbaMatchLabel } from "./bettingSync";
+import { matchTied, matchWinner, nextWakeMs, shouldLock, tbaMatchLabel } from "./bettingSync";
 
 const modules = import.meta.glob("./**/*.ts");
 const EVENT = "2026vaale1";
@@ -89,10 +89,27 @@ describe("shouldLock / matchWinner / tbaMatchLabel", () => {
     expect(matchWinner(match("qm", 1, 1, 50, 40))).toBe("red");
     expect(matchWinner(match("qm", 1, 1, 40, 50))).toBe("blue");
   });
-  test("a tie or an unplayed match has no winner — left for an admin", () => {
+  test("a tie or an unplayed match has no winner", () => {
     expect(matchWinner(match("qm", 1, 1, 40, 40))).toBeNull();
     expect(matchWinner(match("qm", 1, 1, -1, -1))).toBeNull();
     expect(matchWinner(match("qm", 1, 1, 40, 40, null, ""))).toBeNull();
+  });
+});
+
+describe("matchTied", () => {
+  test("a qualification tie is final, so it is refunded", () => {
+    expect(matchTied(match("qm", 1, 1, 40, 40))).toBe(true);
+  });
+  test("a playoff tie is refunded only once its score breakdown is present", () => {
+    expect(matchTied(match("sf", 1, 1, 40, 40))).toBe(false);
+    expect(matchTied({ ...match("sf", 1, 1, 40, 40), score_breakdown: {} })).toBe(true);
+  });
+  test("an unplayed match is not a tie", () => {
+    expect(matchTied(match("qm", 1, 2, -1, -1))).toBe(false);
+    expect(matchTied({ ...match("sf", 1, 2, -1, -1), score_breakdown: {} })).toBe(false);
+  });
+  test("a match with a winner is not a tie, even with equal scores", () => {
+    expect(matchTied(match("qm", 1, 1, 40, 40, null, "red"))).toBe(false);
   });
 });
 
@@ -266,6 +283,57 @@ describe("syncPlayedMatches (lock + auto-payout)", () => {
     expect(after).toBe(first);
   });
 
+  test("a tied qualification match refunds every stake in full, and only once", async () => {
+    const { t, as, userId, ids } = await setup();
+    const otherId = await t.run((ctx) => ctx.db.insert("users", { name: "L", email: "l@team4099.com" }));
+    const asLoser = t.withIdentity({ subject: otherId, issuer: "test", email: "l@team4099.com" });
+    await t.run(async (ctx) => {
+      for (const uid of [userId, otherId]) {
+        await ctx.db.insert("userBalances", { userId: uid as never, eventKey: EVENT, balance: 1000, totalWon: 0, totalLost: 0, totalBet: 0, totalBegs: 0 });
+      }
+    });
+    await as.mutation(api.betting.placeBet, { marketId: ids.Q1 as never, optionId: "red", amount: 100 });
+    await asLoser.mutation(api.betting.placeBet, { marketId: ids.Q1 as never, optionId: "blue", amount: 300 });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify([
+      match("qm", 1, 1, 40, 40, 1000), // played, tied
+    ]), { status: 200 })));
+
+    const balance = (uid: string) => t.run(async (ctx) =>
+      (await ctx.db.query("userBalances").withIndex("by_user_event", (q) => q.eq("userId", uid as never).eq("eventKey", EVENT)).first())!);
+    const refundRows = async () => (await t.run((ctx) => ctx.db.query("coinTransactions").collect()))
+      .filter((r) => r.type === "bet_refunded");
+
+    const first = await as.action(api.bettingSync.syncPlayedMatches, { eventKey: EVENT });
+    expect(first).toMatchObject({ refunded: 1, resolved: 0, totalPaid: 0 });
+    expect(await status(t, ids.Q1)).toBe("cancelled");
+    expect(await balance(userId)).toMatchObject({ balance: 1000, totalBet: 0 });
+    expect(await balance(otherId)).toMatchObject({ balance: 1000, totalBet: 0 });
+
+    const bets = await t.run((ctx) => ctx.db.query("bets").withIndex("by_market", (q) => q.eq("marketId", ids.Q1 as never)).collect());
+    expect(bets).toHaveLength(2);
+    expect(bets.every((b) => b.settled && b.payout === b.amount)).toBe(true);
+
+    const rows = await refundRows();
+    expect(rows.map((r) => r.amount).sort((a, b) => a - b)).toEqual([100, 300]);
+    expect(rows.every((r) => r.note === "Q1 — Match Winner (tie)")).toBe(true);
+
+    // The market is no longer unresolved, so a second pass refunds nothing.
+    const second = await as.action(api.bettingSync.syncPlayedMatches, { eventKey: EVENT });
+    expect(second.refunded).toBe(0);
+    expect(await balance(userId)).toMatchObject({ balance: 1000, totalBet: 0 });
+    expect(await refundRows()).toHaveLength(2);
+  });
+
+  test("a playoff tie with no score breakdown is left for an admin", async () => {
+    const { t, as, ids } = await setup();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify([
+      match("f", 1, 2, 40, 40, 1000), // F1M2: TBA may still be finishing the tiebreak
+    ]), { status: 200 })));
+    const res = await as.action(api.bettingSync.syncPlayedMatches, { eventKey: EVENT });
+    expect(res).toMatchObject({ refunded: 0, resolved: 0 });
+    expect(await status(t, ids.F1M2)).toBe("locked");
+  });
+
   test("placing a bet on a locked market is rejected", async () => {
     const { t, as, ids } = await setup();
     await t.run(async (ctx) => {
@@ -285,7 +353,7 @@ describe("syncPlayedMatches (lock + auto-payout)", () => {
   test("signed-out callers do nothing and never reach TBA", async () => {
     const { t, ids } = await setup();
     expect(await t.action(api.bettingSync.syncPlayedMatches, { eventKey: EVENT }))
-      .toEqual({ locked: 0, resolved: 0, totalPaid: 0 });
+      .toEqual({ locked: 0, resolved: 0, refunded: 0, totalPaid: 0 });
     expect(await status(t, ids.Q1)).toBe("open");
     expect(fetch).not.toHaveBeenCalled();
     expect(await pendingTicks(t)).toHaveLength(0);

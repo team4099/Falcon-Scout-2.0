@@ -3,8 +3,9 @@
 // Betting used to stay open forever and every match had to be resolved by hand
 // in FalconBet's admin UI, so bets sat unpaid long after the match finished.
 // This closes betting the moment a match is scheduled to start and pays out the
-// moment TBA posts a winner, from TBA data fetched *server-side* (never client-
-// supplied, so nobody can lock or resolve a market by lying about a match).
+// moment TBA posts a winner (or refunds a tie TBA treats as final), from TBA data
+// fetched *server-side* (never client-supplied, so nobody can lock or resolve a
+// market by lying about a match).
 //
 // The work is a per-event chain of scheduled `tick` jobs, not a cron. A tick
 // syncs TBA once, then schedules the next tick for the moment something can
@@ -44,14 +45,14 @@ type TbaMatch = {
   actual_time?: number | null;
   winning_alliance?: "red" | "blue" | "" | null;
   alliances?: { red?: { score?: number }; blue?: { score?: number } };
+  score_breakdown?: unknown;
 };
 
 /**
  * The match's winner, if it has one. Prefers TBA's own `winning_alliance`
  * (authoritative — accounts for fouls, tiebreakers, etc.); falls back to
  * comparing scores for older data that lacks the field. Ties and unplayed
- * matches return null and are left for an admin to resolve by hand — FalconBet
- * has no "tie" option to auto-pay.
+ * matches return null; `matchTied` says which ties get refunded.
  */
 export function matchWinner(m: TbaMatch): "red" | "blue" | null {
   if (m.winning_alliance === "red" || m.winning_alliance === "blue") return m.winning_alliance;
@@ -59,6 +60,20 @@ export function matchWinner(m: TbaMatch): "red" | "blue" | null {
   const blue = m.alliances?.blue?.score ?? -1;
   if (red < 0 || blue < 0 || red === blue) return null;
   return red > blue ? "red" : "blue";
+}
+
+/**
+ * A finished match with no winner, to be refunded. Qualification ties are
+ * final. A playoff tie only counts once `score_breakdown` is present: TBA breaks
+ * playoff ties from it, so without it the result may just be incomplete, and a
+ * refund can't be undone. Those stay with an admin.
+ */
+export function matchTied(m: TbaMatch): boolean {
+  if (matchWinner(m)) return false;
+  const red = m.alliances?.red?.score ?? -1;
+  const blue = m.alliances?.blue?.score ?? -1;
+  if (red < 0 || blue < 0 || red !== blue) return false;
+  return m.comp_level === "qm" || (m.score_breakdown !== null && m.score_breakdown !== undefined);
 }
 
 /** Same labels the client writes into market titles (BettingPage matchLabel). */
@@ -91,8 +106,8 @@ export function shouldLock(m: TbaMatch, nowMs: number): boolean {
  * - Not started, start known: wake at the lock moment.
  * - Started or locked, unscored: poll for the result, no sooner than 2 min and
  *   no earlier than 4 min after the start.
- * - Started more than 3 h ago and still unscored (a tie, or never scored): skip.
- *   An admin resolves it by hand.
+ * - Started more than 3 h ago and still unscored (never scored, or a playoff tie
+ *   with no breakdown): skip. An admin resolves it by hand.
  * - Start unknown: recheck in 15 min, but only while the event is live (some
  *   match in the list has an actual time within the last 3 h).
  *
@@ -139,7 +154,7 @@ export const openMarkets = internalQuery({
       .map((m) => ({ id: m._id, title: m.title })),
 });
 
-/** Open or locked — not yet paid out, and not cancelled. What auto-resolve looks at. */
+/** Open or locked — not yet paid out, and not cancelled. What auto-resolve and auto-refund look at. */
 export const unresolvedMarkets = internalQuery({
   args: { eventKey: v.string() },
   handler: async (ctx, { eventKey }) =>
@@ -174,6 +189,7 @@ type SyncResult =
       status: "ok";
       locked: number;
       resolved: number;
+      refunded: number;
       totalPaid: number;
       matches: TbaMatch[];
       /** Titles of markets still open or locked after this pass. */
@@ -216,24 +232,33 @@ async function syncEventMatches(ctx: ActionCtx, eventKey: string): Promise<SyncR
     : 0;
 
   let resolved = 0;
+  let refunded = 0;
   let totalPaid = 0;
   const unresolvedTitles = new Set(unresolved.map((m) => m.title));
   for (const m of matches) {
     const winner = matchWinner(m);
-    if (!winner) continue;
+    if (!winner && !matchTied(m)) continue;
     const title = `${tbaMatchLabel(m)} — Match Winner`;
     if (!byTitle.has(title)) continue;
-    const result = await ctx.runMutation(internal.betting.autoResolveMarket, {
-      eventKey, matchLabel: tbaMatchLabel(m), winner,
-    });
-    unresolvedTitles.delete(title); // settled now, or already closed by someone else
-    if (result) {
-      resolved++;
-      totalPaid += result.totalPaid;
+    if (winner) {
+      const result = await ctx.runMutation(internal.betting.autoResolveMarket, {
+        eventKey, matchLabel: tbaMatchLabel(m), winner,
+      });
+      unresolvedTitles.delete(title); // settled now, or already closed by someone else
+      if (result) {
+        resolved++;
+        totalPaid += result.totalPaid;
+      }
+    } else {
+      const result = await ctx.runMutation(internal.betting.autoRefundMarket, {
+        eventKey, matchLabel: tbaMatchLabel(m),
+      });
+      unresolvedTitles.delete(title); // refunded now, or already closed by someone else
+      if (result) refunded++;
     }
   }
 
-  return { status: "ok", locked, resolved, totalPaid, matches, unresolvedTitles };
+  return { status: "ok", locked, resolved, refunded, totalPaid, matches, unresolvedTitles };
 }
 
 /**
@@ -242,8 +267,8 @@ async function syncEventMatches(ctx: ActionCtx, eventKey: string): Promise<SyncR
  */
 export const syncPlayedMatches = action({
   args: { eventKey: v.string() },
-  handler: async (ctx, { eventKey }): Promise<{ locked: number; resolved: number; totalPaid: number }> => {
-    const none = { locked: 0, resolved: 0, totalPaid: 0 };
+  handler: async (ctx, { eventKey }): Promise<{ locked: number; resolved: number; refunded: number; totalPaid: number }> => {
+    const none = { locked: 0, resolved: 0, refunded: 0, totalPaid: 0 };
     if (!(await ctx.runQuery(internal.tba.isApproved))) return none;
     const res = await syncEventMatches(ctx, eventKey);
     if (res.status === "ok") {
@@ -257,7 +282,9 @@ export const syncPlayedMatches = action({
     } else if (res.status === "fetch-failed") {
       await ctx.runMutation(internal.bettingSync.reviveChain, { eventKey }); // let the chain retry
     }
-    return res.status === "ok" ? { locked: res.locked, resolved: res.resolved, totalPaid: res.totalPaid } : none;
+    return res.status === "ok"
+      ? { locked: res.locked, resolved: res.resolved, refunded: res.refunded, totalPaid: res.totalPaid }
+      : none;
   },
 });
 
