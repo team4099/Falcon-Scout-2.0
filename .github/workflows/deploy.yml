@@ -88,7 +88,17 @@ jobs:
       # is checked: the value is never printed.
       - name: Check ALLOW_DEV_LOGIN is not set on the target deployment
         run: |
-          value="$(npx convex env get ALLOW_DEV_LOGIN 2>/dev/null)"
+          # Keep the CLI's stderr so a failure says why (it never contains the
+          # key or the variable's value; stdout holds the value and is not shown).
+          set +e
+          value="$(npx convex env get ALLOW_DEV_LOGIN 2>"$RUNNER_TEMP/convex-env.err")"
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then
+            echo "::error::Could not read ALLOW_DEV_LOGIN from the deployment (npx convex exit code $code):"
+            cat "$RUNNER_TEMP/convex-env.err"
+            exit 1
+          fi
           if [ -n "$value" ]; then
             echo "::error::ALLOW_DEV_LOGIN is set on the deployment this deploy targets. Remove it (Convex dashboard -> Settings -> Environment Variables) before deploying."
             exit 1
